@@ -31,7 +31,8 @@ SourceTallyState tallyFromInt(int value) {
 
 class VideoSource {
   final int slotIndex; // 1..10
-  final String? directorId; // from port 8887 getDirectorList
+  final String? directorId; // stringified display/key
+  final dynamic rawDirectorId; // exact JSON type (int or String) from YoloBox
   final String name;
   final SourceTallyState tally;
   final String? thumbnailUrl;
@@ -39,6 +40,7 @@ class VideoSource {
   const VideoSource({
     required this.slotIndex,
     this.directorId,
+    this.rawDirectorId,
     required this.name,
     this.tally = SourceTallyState.unselected,
     this.thumbnailUrl,
@@ -46,6 +48,7 @@ class VideoSource {
 
   VideoSource copyWith({
     String? directorId,
+    dynamic rawDirectorId,
     String? name,
     SourceTallyState? tally,
     String? thumbnailUrl,
@@ -53,6 +56,7 @@ class VideoSource {
     return VideoSource(
       slotIndex: slotIndex,
       directorId: directorId ?? this.directorId,
+      rawDirectorId: rawDirectorId ?? this.rawDirectorId,
       name: name ?? this.name,
       tally: tally ?? this.tally,
       thumbnailUrl: thumbnailUrl ?? this.thumbnailUrl,
@@ -63,24 +67,28 @@ class VideoSource {
 class OverlayItem {
   final int slotIndex; // 1..10
   final String? materialId;
+  final dynamic rawMaterialId;
   final String name;
   final bool isActive;
 
   const OverlayItem({
     required this.slotIndex,
     this.materialId,
+    this.rawMaterialId,
     required this.name,
     this.isActive = false,
   });
 
   OverlayItem copyWith({
     String? materialId,
+    dynamic rawMaterialId,
     String? name,
     bool? isActive,
   }) {
     return OverlayItem(
       slotIndex: slotIndex,
       materialId: materialId ?? this.materialId,
+      rawMaterialId: rawMaterialId ?? this.rawMaterialId,
       name: name ?? this.name,
       isActive: isActive ?? this.isActive,
     );
@@ -89,6 +97,7 @@ class OverlayItem {
 
 class MixerChannel {
   final String id;
+  final dynamic rawId;
   final String name;
   final double volume; // 0.0 .. 1.0
   final bool isSelected; // channel ON/OFF
@@ -96,6 +105,7 @@ class MixerChannel {
 
   const MixerChannel({
     required this.id,
+    this.rawId,
     required this.name,
     required this.volume,
     required this.isSelected,
@@ -103,6 +113,7 @@ class MixerChannel {
   });
 
   MixerChannel copyWith({
+    dynamic rawId,
     String? name,
     double? volume,
     bool? isSelected,
@@ -110,6 +121,7 @@ class MixerChannel {
   }) {
     return MixerChannel(
       id: id,
+      rawId: rawId ?? this.rawId,
       name: name ?? this.name,
       volume: volume ?? this.volume,
       isSelected: isSelected ?? this.isSelected,

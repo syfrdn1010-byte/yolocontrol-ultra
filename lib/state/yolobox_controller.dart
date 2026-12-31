@@ -560,19 +560,16 @@ class YoloBoxController extends ChangeNotifier {
       final client = _webClient!;
       await client.ensureAuthenticated();
 
-      final results = await Future.wait<Map<String, dynamic>?>([
-        client.getDeviceStatus().catchError((_) => null),
-        client.getLiveStatus().catchError((_) => null),
-        client.getDirectorList().catchError((_) => null),
-        client.getMaterialList().catchError((_) => null),
-        client.getMixerList().catchError((_) => null),
-      ]);
-
-      final deviceStatus = results[0];
-      final liveStatus = results[1];
-      final directors = results[2];
-      final materials = results[3];
-      final mixers = results[4];
+      // Sequential polling matches YoloBox Ultra's Web Control session model
+      // and avoids concurrent upgrade requests invalidating the session cookie.
+      final deviceStatus =
+          await client.getDeviceStatus().catchError((_) => null);
+      final liveStatus = await client.getLiveStatus().catchError((_) => null);
+      final directors =
+          await client.getDirectorList().catchError((_) => null);
+      final materials =
+          await client.getMaterialList().catchError((_) => null);
+      final mixers = await client.getMixerList().catchError((_) => null);
 
       final anyOk = deviceStatus != null ||
           directors != null ||
@@ -608,7 +605,8 @@ class YoloBoxController extends ChangeNotifier {
         for (int i = 0; i < list.length && i < updated.length; i++) {
           final item = list[i];
           if (item is Map) {
-            final id = item['id']?.toString();
+            final rawId = item['id'];
+            final id = rawId?.toString();
             final name = item['directorName']?.toString() ?? updated[i].name;
             final isSelected = item['isSelected'] == true;
             final thumbUrl = id != null
@@ -616,6 +614,7 @@ class YoloBoxController extends ChangeNotifier {
                 : null;
             updated[i] = updated[i].copyWith(
               directorId: id,
+              rawDirectorId: rawId,
               name: name,
               tally: isSelected
                   ? SourceTallyState.program
@@ -636,7 +635,8 @@ class YoloBoxController extends ChangeNotifier {
         for (int i = 0; i < list.length && i < updated.length; i++) {
           final item = list[i];
           if (item is Map) {
-            final id = item['id']?.toString();
+            final rawId = item['id'];
+            final id = rawId?.toString();
             final name = item['name']?.toString() ??
                 item['materialName']?.toString() ??
                 id ??
@@ -644,6 +644,7 @@ class YoloBoxController extends ChangeNotifier {
             final isSelected = item['isSelected'] == true;
             updated[i] = updated[i].copyWith(
               materialId: id,
+              rawMaterialId: rawId,
               name: name,
               isActive: isSelected,
             );
@@ -656,9 +657,8 @@ class YoloBoxController extends ChangeNotifier {
           (mixers!['data'] as Map)['result'] is List) {
         final list = (mixers['data'] as Map)['result'] as List;
         _mixerChannels = list.whereType<Map>().map((item) {
-          final id = item['id']?.toString() ??
-              item['mixerName']?.toString() ??
-              'ch';
+          final rawId = item['id'] ?? item['mixerName'];
+          final id = rawId?.toString() ?? 'ch';
           final name = item['mixerName']?.toString() ?? id;
           final rawVol = (item['volume'] is num)
               ? (item['volume'] as num).toDouble()
@@ -666,6 +666,7 @@ class YoloBoxController extends ChangeNotifier {
           final normVol = rawVol > 1.0 ? (rawVol / 100.0).clamp(0.0, 1.0) : rawVol.clamp(0.0, 1.0);
           return MixerChannel(
             id: id,
+            rawId: rawId,
             name: name,
             volume: normVol,
             isSelected: item['isSelected'] != false,
@@ -781,7 +782,7 @@ class YoloBoxController extends ChangeNotifier {
 
       try {
         await _webClient!.sendOrder(WebControlOrders.directorChange, {
-          'id': src.directorId,
+          'id': src.rawDirectorId ?? src.directorId,
           'isSelected': true,
         });
         unawaited(refreshWebControlData());
@@ -1001,7 +1002,7 @@ class YoloBoxController extends ChangeNotifier {
     if (_webClient != null && item.materialId != null) {
       try {
         await _webClient!.sendOrder(WebControlOrders.materialChange, {
-          'id': item.materialId,
+          'id': item.rawMaterialId ?? item.materialId,
           'isSelected': nextActive,
         });
         unawaited(refreshWebControlData());
@@ -1084,7 +1085,9 @@ class YoloBoxController extends ChangeNotifier {
     }
 
     if (_webClient == null) return;
-    final payload = <String, dynamic>{'id': channelId};
+    final dynamic rawChannelId =
+        idx != -1 ? (_mixerChannels[idx].rawId ?? channelId) : channelId;
+    final payload = <String, dynamic>{'id': rawChannelId};
     if (volume != null) {
       payload['volume'] = double.parse(volume.clamp(0.0, 1.0).toStringAsFixed(3));
     }

@@ -148,7 +148,7 @@ class WebControlClient {
         expectResponse: expectResponse,
       );
     } catch (e) {
-      // Retry once after refreshing auth session cookie
+      _log('Retry $path after error: $e');
       await ensureAuthenticated(force: true);
       return _rawRequest(
         path,
@@ -207,10 +207,36 @@ class WebControlClient {
       ws = WebSocket.fromUpgradedSocket(socket, serverSide: false);
 
       if (payload != null) {
-        ws.add(jsonEncode(payload));
+        final encoded = jsonEncode(payload);
+        ws.add(encoded);
       }
 
       if (!expectResponse) {
+        // Give YoloBox Ultra time to receive & process the frame (or send an ACK)
+        // before closing the upgraded WebSocket gracefully.
+        final ackCompleter = Completer<void>();
+        final ackTimer = Timer(const Duration(milliseconds: 350), () {
+          if (!ackCompleter.isCompleted) ackCompleter.complete();
+        });
+        ws.listen(
+          (raw) {
+            final text = raw.toString().trim();
+            if (text.isNotEmpty) {
+              _log('RX $cleanPath <- $text');
+            }
+            ackTimer.cancel();
+            if (!ackCompleter.isCompleted) ackCompleter.complete();
+          },
+          onError: (_) {
+            ackTimer.cancel();
+            if (!ackCompleter.isCompleted) ackCompleter.complete();
+          },
+          onDone: () {
+            ackTimer.cancel();
+            if (!ackCompleter.isCompleted) ackCompleter.complete();
+          },
+        );
+        await ackCompleter.future;
         await ws.close();
         return null;
       }
@@ -263,7 +289,7 @@ class WebControlClient {
       try {
         await ws?.close();
       } catch (_) {}
-      httpClient.close(force: true);
+      httpClient.close();
     }
   }
 
