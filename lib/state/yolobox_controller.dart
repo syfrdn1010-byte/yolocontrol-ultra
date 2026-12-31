@@ -1,0 +1,1316 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/yolobox_models.dart';
+import '../protocol/yolobox_constants.dart';
+import '../services/lan_scanner.dart';
+import '../services/web_control_client.dart';
+import '../services/yunxi_ws_client.dart';
+
+/// Unified state controller bridging YoloBox Ultra Control API (port 8889),
+/// Web Control API (port 8887 / 8080), LAN discovery, persistence, and Demo Mode.
+class YoloBoxController extends ChangeNotifier {
+  static const String _prefsSavedDevicesKey = 'yolobox_saved_devices_v1';
+  static const String _prefsLastHostKey = 'yolobox_last_host_v1';
+
+  final YunxiWsClient _wsClient = YunxiWsClient();
+  WebControlClient? _webClient;
+
+  ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
+  bool _webControlConnected = false;
+  bool _isDemoMode = false;
+
+  String _host = '';
+  int _controlPort = YoloBoxPorts.controlWs;
+  int _webControlPort = YoloBoxPorts.webControlWs;
+  int _httpPort = YoloBoxPorts.webControlHttp;
+
+  Timer? _webPollTimer;
+  Timer? _clockTimer;
+  bool _pollInFlight = false;
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  // Raw port 8889 property states
+  final Map<String, int> _deviceStates = {};
+  Set<String>? _supportedProperties;
+
+  // Rich domain state
+  late List<VideoSource> _sources;
+  late List<OverlayItem> _overlays;
+  List<MixerChannel> _mixerChannels = [];
+  DeviceTelemetry _telemetry = const DeviceTelemetry();
+
+  // Timers & local UI state
+  DateTime? _liveStartTime;
+  DateTime? _recordStartTime;
+  int _homeScore = 0;
+  int _awayScore = 0;
+  int _activePtzPreset = 1;
+  int _activeDeviceTab = 2;
+
+  // Network discovery & saved devices
+  List<SavedDevice> _savedDevices = [];
+  List<DiscoveredDevice> _discoveredDevices = [];
+  bool _isScanning = false;
+  double _scanProgress = 0;
+  String? _localWifiIp;
+
+  // Activity logs
+  final List<ProtocolLogEntry> _logs = [];
+
+  YoloBoxController() {
+    _sources = List.generate(
+      10,
+      (i) => VideoSource(slotIndex: i + 1, name: _defaultSourceLabel(i + 1)),
+    );
+    _overlays = List.generate(
+      10,
+      (i) => OverlayItem(slotIndex: i + 1, name: 'Overlay ${i + 1}'),
+    );
+
+    _wsClient.onStateUpdate = _handleWsStateUpdate;
+    _wsClient.onConnectionChange = _handleWsConnectionChange;
+    _wsClient.onLog = _appendLog;
+
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (isLive || isRecording || _isDemoMode) {
+        notifyListeners();
+      }
+    });
+
+    unawaited(_initPrefs());
+  }
+
+  static String _defaultSourceLabel(int index) {
+    const names = [
+      'HDMI 1',
+      'HDMI 2',
+      'HDMI 3',
+      'HDMI 4',
+      'USB-C',
+      'USB-A',
+      'NDI / RTMP',
+      'SD Video 1',
+      'SD Video 2',
+      'Multi-View',
+    ];
+    return index >= 1 && index <= names.length ? names[index - 1] : 'Source $index';
+  }
+
+  // --- Public Getters ---
+
+  ConnectionStatus get connectionStatus => _connectionStatus;
+  bool get isConnected =>
+      _connectionStatus == ConnectionStatus.connected || _isDemoMode;
+  bool get webControlConnected => _webControlConnected || _isDemoMode;
+  bool get isDemoMode => _isDemoMode;
+
+  String get host => _host;
+  int get controlPort => _controlPort;
+  int get webControlPort => _webControlPort;
+  int get httpPort => _httpPort;
+
+  List<VideoSource> get sources => List.unmodifiable(_sources);
+  List<OverlayItem> get overlays => List.unmodifiable(_overlays);
+  List<MixerChannel> get mixerChannels => List.unmodifiable(_mixerChannels);
+  DeviceTelemetry get telemetry => _telemetry;
+  Set<String>? get supportedProperties => _supportedProperties;
+
+  List<SavedDevice> get savedDevices => List.unmodifiable(_savedDevices);
+  List<DiscoveredDevice> get discoveredDevices =>
+      List.unmodifiable(_discoveredDevices);
+  bool get isScanning => _isScanning;
+  double get scanProgress => _scanProgress;
+  String? get localWifiIp => _localWifiIp;
+  List<ProtocolLogEntry> get logs => List.unmodifiable(_logs);
+
+  // Switcher states
+  bool get isLive => (_deviceStates[YoloProps.liveState] ?? 0) == 1;
+  bool get isRecording => (_deviceStates[YoloProps.recordState] ?? 0) == 1;
+  bool get isProgramMax => (_deviceStates[YoloProps.previewMode] ?? 0) == 1;
+  int get hdmiOut1Mode => (_deviceStates[YoloProps.pgmOut1] ?? 0).clamp(0, 3);
+  int get hdmiOut2Mode => (_deviceStates[YoloProps.pgmOut2] ?? 0).clamp(0, 3);
+
+  bool get canTakePreviewToProgram =>
+      (_deviceStates[YoloProps.previewToProgram] ?? 0) == 0;
+  int get directorTransitionMethod =>
+      (_deviceStates[YoloProps.directorTransitionMethod] ?? 0).clamp(0, 2);
+  int get switchMethod =>
+      (_deviceStates[YoloProps.switchMethod] ?? 0).clamp(0, 1);
+
+  bool get isFtbActive => (_deviceStates[YoloProps.ftb] ?? 0) == 1;
+  int get transitionDurationIndex =>
+      (_deviceStates[YoloProps.transitionDuration] ?? 1).clamp(0, 5);
+  int get transitionEffectIndex =>
+      (_deviceStates[YoloProps.transitionMethod] ?? 0).clamp(0, 10);
+
+  bool get isReplayActive => (_deviceStates[YoloProps.replayState] ?? 0) == 1;
+  bool get isMarkInActive => (_deviceStates[YoloProps.markReplay] ?? 0) == 1;
+
+  bool get isAutoSwitchOn => (_deviceStates[YoloProps.autoSwitch] ?? 0) == 1;
+  bool get isVfaOn => (_deviceStates[YoloProps.vfa] ?? 0) == 1;
+
+  bool get isAudioFadeOn => (_deviceStates[YoloProps.audioFade] ?? 0) == 1;
+  bool get isProgramAudioOn =>
+      (_deviceStates[YoloProps.programAudio] ?? 1) == 1;
+
+  bool get isBgmPlaying => (_deviceStates[YoloProps.bgmPlayStatus] ?? 0) == 1;
+  int get bgmPlayModeIndex =>
+      (_deviceStates[YoloProps.bgmPlayMode] ?? 0).clamp(0, 3);
+
+  bool get isLocalVideoPlaying =>
+      (_deviceStates[YoloProps.localVideo] ?? 0) == 1;
+
+  bool get isScoreboardVisible =>
+      (_deviceStates[YoloProps.scoreboardState] ?? 0) == 1;
+  bool get isScoreboardTimerVisible =>
+      (_deviceStates[YoloProps.scoreTimeState] ?? 0) == 1;
+  bool get isScoreboardTimerRunning =>
+      (_deviceStates[YoloProps.timeStartPause] ?? 0) == 1;
+
+  int get homeScore => _homeScore;
+  int get awayScore => _awayScore;
+  int get activePtzPreset => _activePtzPreset;
+  int get activeDeviceTab => _activeDeviceTab;
+
+  Duration get liveElapsed => _liveStartTime == null
+      ? Duration.zero
+      : DateTime.now().difference(_liveStartTime!);
+
+  Duration get recordElapsed => _recordStartTime == null
+      ? Duration.zero
+      : DateTime.now().difference(_recordStartTime!);
+
+  VideoSource? get activeProgramSource {
+    for (final s in _sources) {
+      if (s.tally == SourceTallyState.program) return s;
+    }
+    return null;
+  }
+
+  VideoSource? get activePreviewSource {
+    for (final s in _sources) {
+      if (s.tally == SourceTallyState.preview) return s;
+    }
+    return null;
+  }
+
+  // --- Initialization & Persistence ---
+
+  Future<void> _initPrefs() async {
+    _localWifiIp = await LanScanner.getLocalIpv4();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString(_prefsSavedDevicesKey);
+      if (savedRaw != null && savedRaw.isNotEmpty) {
+        _savedDevices = SavedDevice.decodeList(savedRaw);
+      }
+      final lastHost = prefs.getString(_prefsLastHostKey);
+      if (lastHost != null && lastHost.isNotEmpty) {
+        _host = lastHost;
+      }
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> _persistSavedDevices() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _prefsSavedDevicesKey,
+        SavedDevice.encodeList(_savedDevices),
+      );
+      if (_host.isNotEmpty) {
+        await prefs.setString(_prefsLastHostKey, _host);
+      }
+    } catch (_) {}
+  }
+
+  // --- Connection Management ---
+
+  Future<void> connectToDevice({
+    required String host,
+    int controlPort = YoloBoxPorts.controlWs,
+    int webControlPort = YoloBoxPorts.webControlWs,
+    int httpPort = YoloBoxPorts.webControlHttp,
+    String? deviceName,
+  }) async {
+    final cleanHost = host.trim();
+    if (cleanHost.isEmpty) return;
+
+    await exitDemoMode(notify: false);
+
+    _host = cleanHost;
+    _controlPort = controlPort;
+    _webControlPort = webControlPort;
+    _httpPort = httpPort;
+    _supportedProperties = null;
+
+    _saveDeviceEntry(
+      SavedDevice(
+        name: deviceName ?? 'YoloBox Ultra ($cleanHost)',
+        host: cleanHost,
+        controlPort: controlPort,
+        webControlPort: webControlPort,
+        httpPort: httpPort,
+      ),
+    );
+
+    _webClient = WebControlClient(
+      host: cleanHost,
+      wsPort: webControlPort,
+      httpPort: httpPort,
+      onLog: _appendLog,
+    );
+
+    _connectionStatus = ConnectionStatus.connecting;
+    notifyListeners();
+
+    // Connect both engines concurrently
+    unawaited(_wsClient.connect(cleanHost, port: controlPort));
+    _startWebControlPolling();
+  }
+
+  Future<void> disconnect() async {
+    _isDemoMode = false;
+    _stopWebControlPolling();
+    _webClient?.invalidateSession();
+    _webClient = null;
+    _webControlConnected = false;
+    await _wsClient.disconnect(manual: true);
+    _connectionStatus = ConnectionStatus.disconnected;
+    notifyListeners();
+  }
+
+  void _saveDeviceEntry(SavedDevice device) {
+    _savedDevices.removeWhere((d) => d.host == device.host);
+    _savedDevices.insert(0, device);
+    if (_savedDevices.length > 8) {
+      _savedDevices = _savedDevices.take(8).toList();
+    }
+    unawaited(_persistSavedDevices());
+  }
+
+  Future<void> removeSavedDevice(String host) async {
+    _savedDevices.removeWhere((d) => d.host == host);
+    await _persistSavedDevices();
+    notifyListeners();
+  }
+
+  // --- LAN Discovery ---
+
+  Future<void> scanLocalNetwork() async {
+    if (_isScanning) return;
+    _isScanning = true;
+    _scanProgress = 0;
+    _discoveredDevices = [];
+    _localWifiIp = await LanScanner.getLocalIpv4();
+    _appendLog('SCAN', 'Scanning local subnet (device IP: ${_localWifiIp ?? 'unknown'})...');
+    notifyListeners();
+
+    try {
+      await LanScanner.scanSubnet(
+        controlPort: _controlPort,
+        webControlPort: _webControlPort,
+        onProgress: (p) {
+          _scanProgress = p;
+          notifyListeners();
+        },
+        onFound: (device) {
+          _discoveredDevices = [..._discoveredDevices, device];
+          _appendLog(
+            'SCAN',
+            'Found YoloBox at ${device.ip} (8889:${device.hasControlPort}, 8887:${device.hasWebControlPort})',
+          );
+          notifyListeners();
+        },
+      );
+      _appendLog(
+        'SCAN',
+        'Scan finished — ${_discoveredDevices.length} device(s) found.',
+      );
+    } catch (e) {
+      _appendLog('SCAN', 'Scan error: $e', isError: true);
+    } finally {
+      _isScanning = false;
+      _scanProgress = 1.0;
+      notifyListeners();
+    }
+  }
+
+  // --- Demo / Simulator Mode ---
+
+  Future<void> enterDemoMode() async {
+    await disconnect();
+    _isDemoMode = true;
+    _connectionStatus = ConnectionStatus.demo;
+    _webControlConnected = true;
+    _host = '192.168.1.188 (Demo)';
+
+    _deviceStates
+      ..clear()
+      ..addAll({
+        YoloProps.source(1): 1, // PGM
+        YoloProps.source(2): 2, // PVW
+        YoloProps.source(3): 0,
+        YoloProps.source(4): 3, // Multi
+        YoloProps.overlay(1): 1, // Lower Third ON
+        YoloProps.liveState: 0,
+        YoloProps.recordState: 0,
+        YoloProps.ftb: 0,
+        YoloProps.programAudio: 1,
+        YoloProps.audioFade: 1,
+        YoloProps.transitionMethod: 1, // Fade
+        YoloProps.transitionDuration: 1, // 0.5s
+        YoloProps.directorTransitionMethod: 1,
+        YoloProps.switchMethod: 0, // PVW->PGM
+        YoloProps.pgmOut1: 0,
+        YoloProps.pgmOut2: 1,
+        YoloProps.scoreboardState: 1,
+        YoloProps.scoreTimeState: 1,
+      });
+
+    _sources = const [
+      VideoSource(slotIndex: 1, directorId: 'hdmi1', name: 'HDMI 1 · Main Cam', tally: SourceTallyState.program),
+      VideoSource(slotIndex: 2, directorId: 'hdmi2', name: 'HDMI 2 · Wide Shot', tally: SourceTallyState.preview),
+      VideoSource(slotIndex: 3, directorId: 'hdmi3', name: 'HDMI 3 · Close-Up', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 4, directorId: 'hdmi4', name: 'HDMI 4 · Slides', tally: SourceTallyState.multiSelected),
+      VideoSource(slotIndex: 5, directorId: 'usbc', name: 'USB-C · PTZ Cam', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 6, directorId: 'usba', name: 'USB-A · Overhead', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 7, directorId: 'ndi1', name: 'NDI · Remote Guest', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 8, directorId: 'sd1', name: 'SD · Intro Bumper', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 9, directorId: 'sd2', name: 'SD · Sponsor Loop', tally: SourceTallyState.unselected),
+      VideoSource(slotIndex: 10, directorId: 'mv1', name: 'Side-by-Side PIP', tally: SourceTallyState.unselected),
+    ];
+
+    _overlays = const [
+      OverlayItem(slotIndex: 1, materialId: 'ov1', name: 'Main Lower Third', isActive: true),
+      OverlayItem(slotIndex: 2, materialId: 'ov2', name: 'Channel Logo Bug', isActive: false),
+      OverlayItem(slotIndex: 3, materialId: 'ov3', name: 'Breaking Ticker', isActive: false),
+      OverlayItem(slotIndex: 4, materialId: 'ov4', name: 'Guest Nameplate', isActive: false),
+      OverlayItem(slotIndex: 5, materialId: 'ov5', name: 'Countdown Timer', isActive: false),
+      OverlayItem(slotIndex: 6, materialId: 'ov6', name: 'QR Donation Box', isActive: false),
+      OverlayItem(slotIndex: 7, materialId: 'ov7', name: 'Social Handles', isActive: false),
+      OverlayItem(slotIndex: 8, materialId: 'ov8', name: 'Sponsor Banner', isActive: false),
+      OverlayItem(slotIndex: 9, materialId: 'ov9', name: 'Standby Slate', isActive: false),
+      OverlayItem(slotIndex: 10, materialId: 'ov10', name: 'Outro Credits', isActive: false),
+    ];
+
+    _mixerChannels = const [
+      MixerChannel(id: 'program', name: 'PGM Master', volume: 0.85, isSelected: true, afv: false),
+      MixerChannel(id: 'mic_in', name: 'MIC IN (XLR/3.5)', volume: 0.78, isSelected: true, afv: false),
+      MixerChannel(id: 'line_in', name: 'LINE IN (Mixer)', volume: 0.72, isSelected: true, afv: false),
+      MixerChannel(id: 'hdmi_1', name: 'HDMI 1 Audio', volume: 0.65, isSelected: true, afv: true),
+      MixerChannel(id: 'hdmi_2', name: 'HDMI 2 Audio', volume: 0.50, isSelected: false, afv: true),
+      MixerChannel(id: 'bgm', name: 'BGM Track', volume: 0.35, isSelected: true, afv: false),
+    ];
+
+    _telemetry = const DeviceTelemetry(
+      deviceName: 'YoloBox Ultra (Simulator)',
+      serialNumber: 'YBU-2026-DEMO01',
+      firmwareVersion: 'v2.4.0',
+      softwareVersion: 'Ultra OS 2.4.0',
+      battery: '92%',
+      bitrate: '8.4 Mbps',
+      fps: '60 fps',
+      cpu: '38%',
+      memory: '4.1 / 8 GB',
+      temperature: '43°C',
+      uptime: '02:14:35',
+      wifiSsid: 'Studio-5G-Pro',
+      wifiIpv4: '192.168.1.188',
+    );
+
+    _homeScore = 2;
+    _awayScore = 1;
+    _appendLog('DEMO', 'Entered interactive YoloBox Ultra Simulator Mode');
+    notifyListeners();
+  }
+
+  Future<void> exitDemoMode({bool notify = true}) async {
+    if (!_isDemoMode) return;
+    _isDemoMode = false;
+    _webControlConnected = false;
+    _connectionStatus = ConnectionStatus.disconnected;
+    if (notify) notifyListeners();
+  }
+
+  // --- Engine 1 (Port 8889) Callbacks ---
+
+  void _handleWsConnectionChange(ConnectionStatus status) {
+    if (_isDemoMode) return;
+    _connectionStatus = status;
+    notifyListeners();
+
+    if (status == ConnectionStatus.connected) {
+      unawaited(_wsClient.fetchSpecification().then((spec) {
+        if (spec != null) {
+          _supportedProperties = spec;
+          notifyListeners();
+        }
+      }));
+    }
+  }
+
+  void _handleWsStateUpdate(
+    String property,
+    dynamic value,
+    String? group,
+    String? description,
+  ) {
+    final intVal = value is int ? value : int.tryParse('$value') ?? 0;
+    _deviceStates[property] = intVal;
+
+    // Live / Record timer tracking
+    if (property == YoloProps.liveState) {
+      if (intVal == 1 && _liveStartTime == null) {
+        _liveStartTime = DateTime.now();
+      } else if (intVal == 0) {
+        _liveStartTime = null;
+      }
+    } else if (property == YoloProps.recordState) {
+      if (intVal == 1 && _recordStartTime == null) {
+        _recordStartTime = DateTime.now();
+      } else if (intVal == 0) {
+        _recordStartTime = null;
+      }
+    }
+
+    // Source tally updates
+    if (property.startsWith('preview_source_')) {
+      final idx = int.tryParse(property.replaceFirst('preview_source_', ''));
+      if (idx != null && idx >= 1 && idx <= _sources.length) {
+        final updated = List<VideoSource>.from(_sources);
+        updated[idx - 1] = updated[idx - 1].copyWith(
+          tally: tallyFromInt(intVal),
+          name: (description != null && description.isNotEmpty)
+              ? description
+              : updated[idx - 1].name,
+        );
+        _sources = updated;
+      }
+    }
+
+    // Overlay state updates
+    if (property.startsWith('Overlay_')) {
+      final idx = int.tryParse(property.replaceFirst('Overlay_', ''));
+      if (idx != null && idx >= 1 && idx <= _overlays.length) {
+        final updated = List<OverlayItem>.from(_overlays);
+        updated[idx - 1] = updated[idx - 1].copyWith(isActive: intVal == 1);
+        _overlays = updated;
+      }
+    }
+
+    notifyListeners();
+  }
+
+  // --- Engine 2 (Port 8887) Polling ---
+
+  void _startWebControlPolling() {
+    _stopWebControlPolling();
+    unawaited(refreshWebControlData());
+    _webPollTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => unawaited(refreshWebControlData()),
+    );
+  }
+
+  void _stopWebControlPolling() {
+    _webPollTimer?.cancel();
+    _webPollTimer = null;
+  }
+
+  Future<void> refreshWebControlData() async {
+    if (_isDemoMode || _webClient == null || _pollInFlight) return;
+    _pollInFlight = true;
+
+    try {
+      final client = _webClient!;
+      await client.ensureAuthenticated();
+
+      final results = await Future.wait<Map<String, dynamic>?>([
+        client.getDeviceStatus().catchError((_) => null),
+        client.getLiveStatus().catchError((_) => null),
+        client.getDirectorList().catchError((_) => null),
+        client.getMaterialList().catchError((_) => null),
+        client.getMixerList().catchError((_) => null),
+      ]);
+
+      final deviceStatus = results[0];
+      final liveStatus = results[1];
+      final directors = results[2];
+      final materials = results[3];
+      final mixers = results[4];
+
+      final anyOk = deviceStatus != null ||
+          directors != null ||
+          materials != null ||
+          mixers != null;
+      _webControlConnected = anyOk;
+
+      if (anyOk && _connectionStatus == ConnectionStatus.connecting) {
+        _connectionStatus = ConnectionStatus.connected;
+      }
+
+      if (deviceStatus?['data'] is Map<String, dynamic>) {
+        _telemetry = DeviceTelemetry.fromJson(
+          deviceStatus!['data'] as Map<String, dynamic>,
+        );
+      }
+
+      if (liveStatus?['data'] is Map &&
+          (liveStatus!['data'] as Map)['result'] is Map) {
+        final liveMap = (liveStatus['data'] as Map)['result'] as Map;
+        final living = liveMap['living'] == true;
+        _deviceStates[YoloProps.liveState] = living ? 1 : 0;
+        if (living && liveMap['startTime'] is num) {
+          _liveStartTime = DateTime.fromMillisecondsSinceEpoch(
+            (liveMap['startTime'] as num).toInt(),
+          );
+        } else if (!living) {
+          _liveStartTime = null;
+        }
+      }
+
+      if (directors?['data'] is Map &&
+          (directors!['data'] as Map)['result'] is List) {
+        final list = (directors['data'] as Map)['result'] as List;
+        final updated = List<VideoSource>.from(_sources);
+        for (int i = 0; i < list.length && i < updated.length; i++) {
+          final item = list[i];
+          if (item is Map) {
+            final id = item['id']?.toString();
+            final name = item['directorName']?.toString() ?? updated[i].name;
+            final isSelected = item['isSelected'] == true;
+            final thumbUrl = id != null
+                ? client.buildSceneThumbnailUrl({'id': id})
+                : null;
+            updated[i] = updated[i].copyWith(
+              directorId: id,
+              name: name,
+              tally: isSelected
+                  ? SourceTallyState.program
+                  : (updated[i].tally == SourceTallyState.program
+                      ? SourceTallyState.unselected
+                      : updated[i].tally),
+              thumbnailUrl: thumbUrl,
+            );
+          }
+        }
+        _sources = updated;
+      }
+
+      if (materials?['data'] is Map &&
+          (materials!['data'] as Map)['result'] is List) {
+        final list = (materials['data'] as Map)['result'] as List;
+        final updated = List<OverlayItem>.from(_overlays);
+        for (int i = 0; i < list.length && i < updated.length; i++) {
+          final item = list[i];
+          if (item is Map) {
+            final id = item['id']?.toString();
+            final name = item['name']?.toString() ??
+                item['materialName']?.toString() ??
+                id ??
+                updated[i].name;
+            final isSelected = item['isSelected'] == true;
+            updated[i] = updated[i].copyWith(
+              materialId: id,
+              name: name,
+              isActive: isSelected,
+            );
+          }
+        }
+        _overlays = updated;
+      }
+
+      if (mixers?['data'] is Map &&
+          (mixers!['data'] as Map)['result'] is List) {
+        final list = (mixers['data'] as Map)['result'] as List;
+        _mixerChannels = list.whereType<Map>().map((item) {
+          final id = item['id']?.toString() ??
+              item['mixerName']?.toString() ??
+              'ch';
+          final name = item['mixerName']?.toString() ?? id;
+          final rawVol = (item['volume'] is num)
+              ? (item['volume'] as num).toDouble()
+              : 0.7;
+          final normVol = rawVol > 1.0 ? (rawVol / 100.0).clamp(0.0, 1.0) : rawVol.clamp(0.0, 1.0);
+          return MixerChannel(
+            id: id,
+            name: name,
+            volume: normVol,
+            isSelected: item['isSelected'] != false,
+            afv: item['AFV'] == true,
+          );
+        }).toList();
+      }
+
+      notifyListeners();
+    } catch (_) {
+      _webControlConnected = false;
+    } finally {
+      _pollInFlight = false;
+    }
+  }
+
+  // --- Core Command Dispatch Helpers ---
+
+  Future<void> _sendProperty({
+    required String property,
+    required int value,
+    required String group,
+    String description = '',
+    bool optimistic = true,
+  }) async {
+    if (_isDemoMode) {
+      _deviceStates[property] = value;
+      _appendLog('DEMO', 'Action: $property = $value ($group)');
+      notifyListeners();
+      return;
+    }
+
+    if (optimistic) {
+      _deviceStates[property] = value;
+      notifyListeners();
+    }
+
+    final result = await _wsClient.sendAction(
+      property: property,
+      value: value,
+      group: group,
+      description: description,
+    );
+
+    if (!result.success) {
+      _appendLog('WS-8889', 'Failed $property: ${result.error}', isError: true);
+    }
+  }
+
+  // ===========================================================================
+  // 1. VIDEO SOURCES & DIRECTOR MODE
+  // ===========================================================================
+
+  Future<void> selectVideoSource(int slotIndex) async {
+    if (slotIndex < 1 || slotIndex > _sources.length) return;
+    final src = _sources[slotIndex - 1];
+
+    if (_isDemoMode) {
+      final isPvwMode = switchMethod == 0;
+      _sources = _sources.map((s) {
+        if (s.slotIndex == slotIndex) {
+          return s.copyWith(
+            tally: isPvwMode ? SourceTallyState.preview : SourceTallyState.program,
+          );
+        }
+        if (isPvwMode && s.tally == SourceTallyState.preview) {
+          return s.copyWith(tally: SourceTallyState.unselected);
+        }
+        if (!isPvwMode && s.tally == SourceTallyState.program) {
+          return s.copyWith(tally: SourceTallyState.unselected);
+        }
+        return s;
+      }).toList();
+      _appendLog('DEMO', 'Selected ${src.name} (${isPvwMode ? 'PVW' : 'PGM'})');
+      notifyListeners();
+      return;
+    }
+
+    // Send on primary Control API (port 8889)
+    await _sendProperty(
+      property: YoloProps.source(slotIndex),
+      value: 0,
+      group: YoloGroups.videoSource,
+      description: src.name,
+      optimistic: false,
+    );
+
+    // Fallback to Web Control order if Control API is disconnected
+    if (!_wsClient.isConnected && _webClient != null && src.directorId != null) {
+      await _webClient!.sendOrder(WebControlOrders.directorChange, {
+        'id': src.directorId,
+        'isSelected': true,
+      });
+      unawaited(refreshWebControlData());
+    }
+  }
+
+  Future<void> triggerPreviewToProgram() async {
+    if (_isDemoMode) {
+      final pvw = activePreviewSource;
+      final pgm = activeProgramSource;
+      if (pvw != null) {
+        _sources = _sources.map((s) {
+          if (s.slotIndex == pvw.slotIndex) {
+            return s.copyWith(tally: SourceTallyState.program);
+          }
+          if (pgm != null && s.slotIndex == pgm.slotIndex) {
+            return s.copyWith(tally: SourceTallyState.preview);
+          }
+          return s;
+        }).toList();
+      }
+      _appendLog('DEMO', 'TAKE: Preview → Program');
+      notifyListeners();
+      return;
+    }
+
+    await _sendProperty(
+      property: YoloProps.previewToProgram,
+      value: 0,
+      group: YoloGroups.preview,
+      description: 'Preview To Program',
+      optimistic: false,
+    );
+  }
+
+  Future<void> setDirectorTransitionMethod(int modeIndex) async {
+    await _sendProperty(
+      property: YoloProps.directorTransitionMethod,
+      value: modeIndex.clamp(0, 2),
+      group: YoloGroups.preview,
+      description: 'Director Transition Method',
+    );
+  }
+
+  Future<void> setSwitchMethod(int modeIndex) async {
+    await _sendProperty(
+      property: YoloProps.switchMethod,
+      value: modeIndex.clamp(0, 1),
+      group: YoloGroups.preview,
+      description: 'Switch Method',
+    );
+  }
+
+  // ===========================================================================
+  // 2. STREAM, RECORD & HDMI OUTPUTS
+  // ===========================================================================
+
+  Future<void> toggleGoLive() async {
+    final next = isLive ? 0 : 1;
+    if (_isDemoMode) {
+      _deviceStates[YoloProps.liveState] = next;
+      _liveStartTime = next == 1 ? DateTime.now() : null;
+      _appendLog('DEMO', next == 1 ? 'LIVE STREAM STARTED' : 'LIVE STREAM STOPPED');
+      notifyListeners();
+      return;
+    }
+
+    await _sendProperty(
+      property: YoloProps.liveState,
+      value: next,
+      group: YoloGroups.liveStreaming,
+      description: 'Go Live/Pause Live',
+    );
+    _liveStartTime = next == 1 ? DateTime.now() : null;
+
+    if (!_wsClient.isConnected && _webClient != null) {
+      await _webClient!.sendOrder(WebControlOrders.liveStatus, {
+        'status': next == 1 ? 'start' : 'stop',
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleRecord() async {
+    final next = isRecording ? 0 : 1;
+    _recordStartTime = next == 1 ? DateTime.now() : null;
+    await _sendProperty(
+      property: YoloProps.recordState,
+      value: next,
+      group: YoloGroups.recording,
+      description: 'Record/Stop Recording',
+    );
+  }
+
+  Future<void> triggerProgramMax() async {
+    await _sendProperty(
+      property: YoloProps.previewMode,
+      value: 1,
+      group: YoloGroups.liveStream,
+      description: 'Program Max',
+    );
+  }
+
+  Future<void> setHdmiOut1Mode(int mode) async {
+    await _sendProperty(
+      property: YoloProps.pgmOut1,
+      value: mode.clamp(0, 3),
+      group: YoloGroups.preview,
+      description: 'HDMI OUT1 Mode',
+    );
+  }
+
+  Future<void> setHdmiOut2Mode(int mode) async {
+    await _sendProperty(
+      property: YoloProps.pgmOut2,
+      value: mode.clamp(0, 3),
+      group: YoloGroups.preview,
+      description: 'HDMI OUT2 Mode',
+    );
+  }
+
+  // ===========================================================================
+  // 3. TRANSITIONS & FTB & AUTO-SWITCH
+  // ===========================================================================
+
+  Future<void> toggleFtb() async {
+    await _sendProperty(
+      property: YoloProps.ftb,
+      value: isFtbActive ? 0 : 1,
+      group: YoloGroups.preview,
+      description: 'FTB',
+    );
+  }
+
+  Future<void> setTransitionDuration(int index) async {
+    await _sendProperty(
+      property: YoloProps.transitionDuration,
+      value: index.clamp(0, 5),
+      group: YoloGroups.transitions,
+      description: 'Transition Duration',
+    );
+  }
+
+  Future<void> setTransitionEffect(int index) async {
+    await _sendProperty(
+      property: YoloProps.transitionMethod,
+      value: index.clamp(0, 10),
+      group: YoloGroups.transitions,
+      description: 'Transition Method',
+    );
+  }
+
+  Future<void> toggleAutoSwitch() async {
+    await _sendProperty(
+      property: YoloProps.autoSwitch,
+      value: isAutoSwitchOn ? 0 : 1,
+      group: YoloGroups.autoFunction,
+      description: 'Auto Switch',
+    );
+  }
+
+  Future<void> toggleVfa() async {
+    await _sendProperty(
+      property: YoloProps.vfa,
+      value: isVfaOn ? 0 : 1,
+      group: YoloGroups.autoFunction,
+      description: 'VFA',
+    );
+  }
+
+  // ===========================================================================
+  // 4. OVERLAYS (1..10)
+  // ===========================================================================
+
+  Future<void> toggleOverlay(int slotIndex) async {
+    if (slotIndex < 1 || slotIndex > _overlays.length) return;
+    final item = _overlays[slotIndex - 1];
+    final nextActive = !item.isActive;
+
+    final updated = List<OverlayItem>.from(_overlays);
+    updated[slotIndex - 1] = item.copyWith(isActive: nextActive);
+    _overlays = updated;
+    notifyListeners();
+
+    if (_isDemoMode) {
+      _appendLog('DEMO', 'Overlay "${item.name}" -> ${nextActive ? 'ON' : 'OFF'}');
+      return;
+    }
+
+    await _sendProperty(
+      property: YoloProps.overlay(slotIndex),
+      value: 0,
+      group: YoloGroups.overlay,
+      description: item.name,
+      optimistic: false,
+    );
+
+    if (!_wsClient.isConnected && _webClient != null && item.materialId != null) {
+      await _webClient!.sendOrder(WebControlOrders.materialChange, {
+        'id': item.materialId,
+        'isSelected': nextActive,
+      });
+    }
+  }
+
+  // ===========================================================================
+  // 5. AUDIO MIXER & BGM
+  // ===========================================================================
+
+  Future<void> toggleAudioFade() async {
+    await _sendProperty(
+      property: YoloProps.audioFade,
+      value: isAudioFadeOn ? 0 : 1,
+      group: YoloGroups.audio,
+      description: 'Audio Fade',
+    );
+  }
+
+  Future<void> toggleProgramAudio() async {
+    await _sendProperty(
+      property: YoloProps.programAudio,
+      value: isProgramAudioOn ? 0 : 1,
+      group: YoloGroups.audio,
+      description: 'Program Audio',
+    );
+  }
+
+  Future<void> adjustPgmVolume({required bool increase}) async {
+    await _sendProperty(
+      property: increase ? YoloProps.pgmVolumePlus : YoloProps.pgmVolumeReduce,
+      value: 0,
+      group: YoloGroups.audio,
+      description: increase ? 'PGM Volume +' : 'PGM Volume -',
+      optimistic: false,
+    );
+  }
+
+  Future<void> adjustMonitorVolume({required bool increase}) async {
+    await _sendProperty(
+      property: increase
+          ? YoloProps.monitorVolumePlus
+          : YoloProps.monitorVolumeReduce,
+      value: 0,
+      group: YoloGroups.audio,
+      description: increase ? 'Monitor Volume +' : 'Monitor Volume -',
+      optimistic: false,
+    );
+  }
+
+  Future<void> updateMixerChannel(
+    String channelId, {
+    double? volume,
+    bool? isSelected,
+    bool? afv,
+  }) async {
+    final idx = _mixerChannels.indexWhere((c) => c.id == channelId);
+    if (idx != -1) {
+      final updated = List<MixerChannel>.from(_mixerChannels);
+      updated[idx] = updated[idx].copyWith(
+        volume: volume,
+        isSelected: isSelected,
+        afv: afv,
+      );
+      _mixerChannels = updated;
+      notifyListeners();
+    }
+
+    if (_isDemoMode) {
+      _appendLog(
+        'DEMO',
+        'Mixer $channelId -> vol=${volume != null ? '${(volume * 100).round()}%' : '-'} on=$isSelected afv=$afv',
+      );
+      return;
+    }
+
+    if (_webClient == null) return;
+    final payload = <String, dynamic>{'id': channelId};
+    if (volume != null) {
+      payload['volume'] = double.parse(volume.clamp(0.0, 1.0).toStringAsFixed(3));
+    }
+    if (isSelected != null) payload['isSelected'] = isSelected;
+    if (afv != null) payload['AFV'] = afv;
+
+    try {
+      await _webClient!.sendOrder(WebControlOrders.mixerChange, payload);
+    } catch (e) {
+      _appendLog('WEB-8887', 'Mixer update failed: $e', isError: true);
+    }
+  }
+
+  Future<void> toggleBgmPlayPause() async {
+    await _sendProperty(
+      property: YoloProps.bgmPlayStatus,
+      value: isBgmPlaying ? 0 : 1,
+      group: YoloGroups.backgroundMusic,
+      description: 'Play/Pause BGM',
+    );
+  }
+
+  Future<void> setBgmPlayMode(int index) async {
+    await _sendProperty(
+      property: YoloProps.bgmPlayMode,
+      value: index.clamp(0, 3),
+      group: YoloGroups.backgroundMusic,
+      description: 'BGM Play Mode',
+    );
+  }
+
+  Future<void> bgmNextTrack() async {
+    await _sendProperty(
+      property: YoloProps.bgmNextSong,
+      value: 0,
+      group: YoloGroups.backgroundMusic,
+      description: 'Next BGM',
+      optimistic: false,
+    );
+  }
+
+  Future<void> bgmPrevTrack() async {
+    await _sendProperty(
+      property: YoloProps.bgmPrevSong,
+      value: 0,
+      group: YoloGroups.backgroundMusic,
+      description: 'Previous BGM',
+      optimistic: false,
+    );
+  }
+
+  Future<void> adjustBgmVolume({required bool increase}) async {
+    await _sendProperty(
+      property: increase ? YoloProps.bgmVolumePlus : YoloProps.bgmVolumeMinus,
+      value: 0,
+      group: YoloGroups.backgroundMusic,
+      description: increase ? 'BGM Volume +' : 'BGM Volume -',
+      optimistic: false,
+    );
+  }
+
+  // ===========================================================================
+  // 6. SCOREBOARD & COMMENTS
+  // ===========================================================================
+
+  Future<void> toggleScoreboard() async {
+    await _sendProperty(
+      property: YoloProps.scoreboardState,
+      value: isScoreboardVisible ? 0 : 1,
+      group: YoloGroups.scoreboard,
+      description: 'Scoreboard',
+    );
+  }
+
+  Future<void> toggleScoreboardTimerVisible() async {
+    await _sendProperty(
+      property: YoloProps.scoreTimeState,
+      value: isScoreboardTimerVisible ? 0 : 1,
+      group: YoloGroups.scoreboard,
+      description: 'Scoreboard Time',
+    );
+  }
+
+  Future<void> toggleScoreboardTimerRun() async {
+    await _sendProperty(
+      property: YoloProps.timeStartPause,
+      value: isScoreboardTimerRunning ? 0 : 1,
+      group: YoloGroups.scoreboard,
+      description: 'Time Start/Pause',
+    );
+  }
+
+  Future<void> adjustTeamScore({required bool isHome, required int delta}) async {
+    String prop;
+    int modeValue;
+
+    if (isHome) {
+      _homeScore = (_homeScore + delta).clamp(0, 999);
+      switch (delta) {
+        case 1:
+          prop = YoloProps.homePlus1;
+          modeValue = 3;
+        case 2:
+          prop = YoloProps.homePlus2;
+          modeValue = 4;
+        case 3:
+          prop = YoloProps.homePlus3;
+          modeValue = 5;
+        case -1:
+          prop = YoloProps.homeMinus1;
+          modeValue = 0;
+        case -2:
+          prop = YoloProps.homeMinus2;
+          modeValue = 1;
+        default:
+          prop = YoloProps.homeMinus3;
+          modeValue = 2;
+      }
+    } else {
+      _awayScore = (_awayScore + delta).clamp(0, 999);
+      switch (delta) {
+        case 1:
+          prop = YoloProps.awayPlus1;
+          modeValue = 9;
+        case 2:
+          prop = YoloProps.awayPlus2;
+          modeValue = 10;
+        case 3:
+          prop = YoloProps.awayPlus3;
+          modeValue = 11;
+        case -1:
+          prop = YoloProps.awayMinus1;
+          modeValue = 6;
+        case -2:
+          prop = YoloProps.awayMinus2;
+          modeValue = 7;
+        default:
+          prop = YoloProps.awayMinus3;
+          modeValue = 8;
+      }
+    }
+
+    notifyListeners();
+    await _sendProperty(
+      property: prop,
+      value: modeValue,
+      group: YoloGroups.scoreboard,
+      description: '${isHome ? 'Home' : 'Away'} Score ${delta > 0 ? '+$delta' : '$delta'}',
+      optimistic: false,
+    );
+  }
+
+  Future<void> featureComment() async {
+    await _sendProperty(
+      property: YoloProps.featureComment,
+      value: 1,
+      group: YoloGroups.comment,
+      description: 'Feature The Comment',
+      optimistic: false,
+    );
+  }
+
+  Future<void> hideComment() async {
+    await _sendProperty(
+      property: YoloProps.hideComment,
+      value: 0,
+      group: YoloGroups.comment,
+      description: 'Hide The Comment',
+      optimistic: false,
+    );
+  }
+
+  // ===========================================================================
+  // 7. REPLAY, PTZ, LOCAL VIDEO, PDF, IMAGE, DEVICE TABS
+  // ===========================================================================
+
+  Future<void> toggleReplay() async {
+    await _sendProperty(
+      property: YoloProps.replayState,
+      value: isReplayActive ? 0 : 1,
+      group: YoloGroups.replay,
+      description: 'Start/Stop Replay',
+    );
+  }
+
+  Future<void> captureReplay() async {
+    await _sendProperty(
+      property: YoloProps.replayCapture,
+      value: 0,
+      group: YoloGroups.replay,
+      description: 'Capture Replay',
+      optimistic: false,
+    );
+  }
+
+  Future<void> playLastReplay() async {
+    await _sendProperty(
+      property: YoloProps.playLast,
+      value: 1,
+      group: YoloGroups.replay,
+      description: 'Play Last Replay',
+      optimistic: false,
+    );
+  }
+
+  Future<void> toggleMarkInOut() async {
+    await _sendProperty(
+      property: YoloProps.markReplay,
+      value: isMarkInActive ? 0 : 1,
+      group: YoloGroups.replay,
+      description: 'Mark In / Out',
+    );
+  }
+
+  Future<void> selectPtzPosition(int position) async {
+    final pos = position.clamp(1, 5);
+    _activePtzPreset = pos;
+    notifyListeners();
+    await _sendProperty(
+      property: YoloProps.ptzPosition(pos),
+      value: pos - 1,
+      group: YoloGroups.ptz,
+      description: 'PTZ Position $pos',
+      optimistic: false,
+    );
+  }
+
+  Future<void> toggleLocalVideo() async {
+    await _sendProperty(
+      property: YoloProps.localVideo,
+      value: isLocalVideoPlaying ? 0 : 1,
+      group: YoloGroups.localVideo,
+      description: 'Play/Pause Local Video',
+    );
+  }
+
+  Future<void> pdfNavigate({required bool next}) async {
+    await _sendProperty(
+      property: YoloProps.pdfMode,
+      value: next ? 1 : 0,
+      group: YoloGroups.liveStream,
+      description: next ? 'PDF Next Page' : 'PDF Last Page',
+      optimistic: false,
+    );
+  }
+
+  Future<void> imageNavigate({required bool next}) async {
+    await _sendProperty(
+      property: next ? YoloProps.imagesNext : YoloProps.imagesLast,
+      value: 0,
+      group: YoloGroups.liveStream,
+      description: next ? 'Image Next Page' : 'Image Last Page',
+      optimistic: false,
+    );
+  }
+
+  Future<void> switchDeviceTab(int tabId) async {
+    _activeDeviceTab = tabId;
+    notifyListeners();
+    await _sendProperty(
+      property: YoloProps.menuSwitch,
+      value: tabId,
+      group: YoloGroups.menu,
+      description: 'Switch Device Tab $tabId',
+      optimistic: false,
+    );
+  }
+
+  // --- Logs ---
+
+  void _appendLog(String source, String message, {bool isError = false}) {
+    _logs.insert(
+      0,
+      ProtocolLogEntry(
+        timestamp: DateTime.now(),
+        source: source,
+        message: message,
+        isError: isError,
+      ),
+    );
+    if (_logs.length > 100) {
+      _logs.removeRange(100, _logs.length);
+    }
+    notifyListeners();
+  }
+
+  void clearLogs() {
+    _logs.clear();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _clockTimer?.cancel();
+    _stopWebControlPolling();
+    unawaited(_wsClient.dispose());
+    super.dispose();
+  }
+}
