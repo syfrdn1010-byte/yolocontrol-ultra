@@ -20,6 +20,7 @@ class YoloBoxController extends ChangeNotifier {
   static const String _prefsPtzHostKey = 'yolobox_ptz_host_v1';
   static const String _prefsPtzPortKey = 'yolobox_ptz_port_v1';
   static const String _prefsPtzTransportKey = 'yolobox_ptz_transport_v1';
+  static const String _prefsPtzPreviewUrlKey = 'yolobox_ptz_preview_url_v1';
 
   final YunxiWsClient _wsClient = YunxiWsClient();
   WebControlClient? _webClient;
@@ -31,11 +32,14 @@ class YoloBoxController extends ChangeNotifier {
   bool _relayClientConnected = false;
   int _relayConnectedClients = 0;
 
-  // VISCA-over-IP PTZ Camera Controller
+  // VISCA-over-IP PTZ Camera Controller & Live Preview
   final ViscaPtzClient _ptzClient = ViscaPtzClient();
   int _ptzPanTiltSpeed = 10;
   int _ptzZoomSpeed = 4;
   PtzDirection _ptzActiveDirection = PtzDirection.stop;
+  String _ptzPreviewUrl = '';
+  // 0 = Follow Active Program, 1..10 = Specific YoloBox Source, -1 = Direct PTZ Camera Snapshot URL
+  int _ptzPreviewSourceSlot = 0;
 
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
   ConnectionStatus _ws8889Status = ConnectionStatus.disconnected;
@@ -84,6 +88,7 @@ class YoloBoxController extends ChangeNotifier {
   // Network discovery & saved devices
   List<SavedDevice> _savedDevices = [];
   List<DiscoveredDevice> _discoveredDevices = [];
+  List<DiscoveredRelayHost> _discoveredRelayHosts = [];
   bool _isScanning = false;
   double _scanProgress = 0;
   String? _localWifiIp;
@@ -91,7 +96,7 @@ class YoloBoxController extends ChangeNotifier {
   // Activity logs
   final List<ProtocolLogEntry> _logs = [];
 
-  YoloBoxController() {
+  YoloBoxController({bool autoDiscoverOnStart = true}) {
     _sources = List.generate(
       10,
       (i) => VideoSource(slotIndex: i + 1, name: _defaultSourceLabel(i + 1)),
@@ -109,6 +114,7 @@ class YoloBoxController extends ChangeNotifier {
 
     _relayServer.onLog = _appendLog;
     _relayServer.buildStateSnapshot = _buildRelaySnapshot;
+    _relayServer.getYoloboxIp = () => _host;
     _relayServer.onCommand = _handleRelayCommand;
     _relayServer.onClientCountChanged = (count) {
       _relayConnectedClients = count;
@@ -129,7 +135,7 @@ class YoloBoxController extends ChangeNotifier {
       }
     });
 
-    unawaited(_initPrefs());
+    unawaited(_initPrefs(autoDiscoverOnStart: autoDiscoverOnStart));
   }
 
   static String _defaultSourceLabel(int index) {
@@ -171,6 +177,35 @@ class YoloBoxController extends ChangeNotifier {
   int get ptzPanTiltSpeed => _ptzPanTiltSpeed;
   int get ptzZoomSpeed => _ptzZoomSpeed;
   PtzDirection get ptzActiveDirection => _ptzActiveDirection;
+  String get ptzPreviewUrl => _ptzPreviewUrl;
+  int get ptzPreviewSourceSlot => _ptzPreviewSourceSlot;
+
+  /// Resolves the active live preview image URL for the PTZ monitor:
+  /// - slot == -1: Direct PTZ camera snapshot URL (or auto-derived from ptzHost)
+  /// - slot == 0: Active Program source thumbnail from YoloBox Ultra (port 8080)
+  /// - slot 1..10: Selected YoloBox Ultra source thumbnail
+  String? get activePtzPreviewImageUrl {
+    if (_isDemoMode) return null;
+    if (_ptzPreviewSourceSlot == -1) {
+      if (_ptzPreviewUrl.trim().isNotEmpty) return _ptzPreviewUrl.trim();
+      if (_ptzClient.host.trim().isNotEmpty) {
+        return 'http://${_ptzClient.host.trim()}/snapshot.jpg';
+      }
+      return null;
+    }
+    if (_ptzPreviewSourceSlot == 0) {
+      return activeProgramSource?.thumbnailUrl ??
+          (_sources.isNotEmpty ? _sources.first.thumbnailUrl : null);
+    }
+    final idx = _ptzPreviewSourceSlot - 1;
+    if (idx >= 0 && idx < _sources.length) {
+      return _sources[idx].thumbnailUrl;
+    }
+    return null;
+  }
+
+  List<DiscoveredRelayHost> get discoveredRelayHosts =>
+      List.unmodifiable(_discoveredRelayHosts);
 
   String get activeEngineSummary {
     if (_isDemoMode) return 'Simulator Mode';
@@ -280,7 +315,7 @@ class YoloBoxController extends ChangeNotifier {
 
   // --- Initialization & Persistence ---
 
-  Future<void> _initPrefs() async {
+  Future<void> _initPrefs({bool autoDiscoverOnStart = true}) async {
     _localWifiIp = await LanScanner.getLocalIpv4();
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -306,8 +341,20 @@ class YoloBoxController extends ChangeNotifier {
           savedPtzTransport < ViscaTransport.values.length) {
         _ptzClient.transport = ViscaTransport.values[savedPtzTransport];
       }
+      final savedPtzPreview = prefs.getString(_prefsPtzPreviewUrlKey);
+      if (savedPtzPreview != null) {
+        _ptzPreviewUrl = savedPtzPreview;
+      }
     } catch (_) {}
     notifyListeners();
+
+    if (autoDiscoverOnStart &&
+        !_disposed &&
+        !isConnected &&
+        !_isDemoMode &&
+        _localWifiIp != null) {
+      unawaited(scanLocalNetwork(autoConnect: true));
+    }
   }
 
   Future<void> _persistSavedDevices() async {
@@ -366,6 +413,12 @@ class YoloBoxController extends ChangeNotifier {
     // Connect both engines concurrently
     unawaited(_wsClient.connect(cleanHost, port: controlPort));
     _startWebControlPolling();
+
+    // Automatically enable Multi-HP Host Server on HP 1 so HP 2+ can auto-join
+    // without kicking YoloBox Ultra's single Web Control session.
+    if (!_relayServer.isRunning) {
+      unawaited(startRelayHost());
+    }
   }
 
   Future<void> disconnect() async {
@@ -394,38 +447,72 @@ class YoloBoxController extends ChangeNotifier {
     notifyListeners();
   }
 
-  // --- LAN Discovery ---
+  // --- LAN Discovery & Smart Auto-Connect ---
 
-  Future<void> scanLocalNetwork() async {
-    if (_isScanning) return;
+  Future<void> scanLocalNetwork({bool autoConnect = true}) async {
+    if (_isScanning || _disposed) return;
     _isScanning = true;
     _scanProgress = 0;
     _discoveredDevices = [];
+    _discoveredRelayHosts = [];
     _localWifiIp = await LanScanner.getLocalIpv4();
-    _appendLog('SCAN', 'Scanning local subnet (device IP: ${_localWifiIp ?? 'unknown'})...');
+    _appendLog(
+      'SCAN',
+      'Scanning Wi-Fi LAN (IP HP ini: ${_localWifiIp ?? 'unknown'}) untuk YoloBox & HP Host...',
+    );
     notifyListeners();
 
     try {
-      await LanScanner.scanSubnet(
+      final result = await LanScanner.scanSubnet(
         controlPort: _controlPort,
         webControlPort: _webControlPort,
+        relayPort: MultiPhoneRelayServer.defaultPort,
         onProgress: (p) {
           _scanProgress = p;
           notifyListeners();
         },
-        onFound: (device) {
+        onFoundYolobox: (device) {
           _discoveredDevices = [..._discoveredDevices, device];
           _appendLog(
             'SCAN',
-            'Found YoloBox at ${device.ip} (8889:${device.hasControlPort}, 8887:${device.hasWebControlPort})',
+            'Ditemukan YoloBox Ultra: ${device.ip} (8889:${device.hasControlPort}, 8887:${device.hasWebControlPort})',
+          );
+          notifyListeners();
+        },
+        onFoundRelayHost: (host) {
+          _discoveredRelayHosts = [..._discoveredRelayHosts, host];
+          _appendLog(
+            'SCAN',
+            'Ditemukan HP Host aktif: ${host.ip}:${host.port} (YoloBox: ${host.yoloboxIp ?? '-'})',
           );
           notifyListeners();
         },
       );
+
       _appendLog(
         'SCAN',
-        'Scan finished — ${_discoveredDevices.length} device(s) found.',
+        'Scan selesai — ${result.yoloboxDevices.length} YoloBox, ${result.relayHosts.length} HP Host ditemukan.',
       );
+
+      if (autoConnect && !_disposed && !isConnected && !_isDemoMode) {
+        if (result.relayHosts.isNotEmpty) {
+          // Priority 1: Another phone is already Host for the YoloBox -> auto-join as Client!
+          final hostPhone = result.relayHosts.first;
+          _appendLog(
+            'RELAY',
+            'Auto-Connect: Sudah ada HP Host (${hostPhone.ip}) — otomatis gabung sebagai Client!',
+          );
+          unawaited(connectRelayClient(hostPhone.ip, port: hostPhone.port));
+        } else if (result.yoloboxDevices.isNotEmpty) {
+          // Priority 2: No Host phone yet -> connect directly to YoloBox & become Host!
+          final yolo = result.yoloboxDevices.first;
+          _appendLog(
+            'SCAN',
+            'Auto-Connect: Langsung terhubung ke YoloBox Ultra (${yolo.ip}) & aktifkan mode Host!',
+          );
+          unawaited(connectToDevice(host: yolo.ip));
+        }
+      }
     } catch (e) {
       _appendLog('SCAN', 'Scan error: $e', isError: true);
     } finally {
@@ -1473,10 +1560,14 @@ class YoloBoxController extends ChangeNotifier {
     required String host,
     required int port,
     required ViscaTransport transport,
+    String? previewUrl,
   }) async {
     _ptzClient.host = host.trim();
     _ptzClient.port = port;
     _ptzClient.transport = transport;
+    if (previewUrl != null) {
+      _ptzPreviewUrl = previewUrl.trim();
+    }
     _appendLog('PTZ', 'PTZ Camera disimpan: ${_ptzClient.host}:${_ptzClient.port} (${transport.name})');
     notifyListeners();
     try {
@@ -1484,7 +1575,15 @@ class YoloBoxController extends ChangeNotifier {
       await prefs.setString(_prefsPtzHostKey, _ptzClient.host);
       await prefs.setInt(_prefsPtzPortKey, _ptzClient.port);
       await prefs.setInt(_prefsPtzTransportKey, transport.index);
+      if (previewUrl != null) {
+        await prefs.setString(_prefsPtzPreviewUrlKey, _ptzPreviewUrl);
+      }
     } catch (_) {}
+  }
+
+  void setPtzPreviewSourceSlot(int slot) {
+    _ptzPreviewSourceSlot = slot;
+    notifyListeners();
   }
 
   void setPtzPanTiltSpeed(int speed) {

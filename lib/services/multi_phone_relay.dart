@@ -22,6 +22,7 @@ class MultiPhoneRelayServer {
   RelayCommandHandler? onCommand;
   void Function(int clientCount)? onClientCountChanged;
   Map<String, dynamic> Function()? buildStateSnapshot;
+  String Function()? getYoloboxIp;
   LogCallback? onLog;
 
   bool get isRunning => _server != null;
@@ -50,6 +51,7 @@ class MultiPhoneRelayServer {
             ..write(jsonEncode({
               'service': 'YoloControl Ultra Multi-HP Relay',
               'clients': _clients.length,
+              'yoloboxIp': getYoloboxIp?.call() ?? '',
             }))
             ..close();
         }

@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -18,6 +21,7 @@ class ProductionTab extends StatefulWidget {
 class _ProductionTabState extends State<ProductionTab> {
   late final TextEditingController _ptzIpCtrl;
   late final TextEditingController _ptzPortCtrl;
+  late final TextEditingController _ptzPreviewUrlCtrl;
   late ViscaTransport _ptzTransport;
   bool _showPtzSettings = false;
 
@@ -26,6 +30,9 @@ class _ProductionTabState extends State<ProductionTab> {
     super.initState();
     _ptzIpCtrl = TextEditingController(text: widget.controller.ptzHost);
     _ptzPortCtrl = TextEditingController(text: '${widget.controller.ptzPort}');
+    _ptzPreviewUrlCtrl = TextEditingController(
+      text: widget.controller.ptzPreviewUrl,
+    );
     _ptzTransport = widget.controller.ptzTransport;
   }
 
@@ -33,6 +40,7 @@ class _ProductionTabState extends State<ProductionTab> {
   void dispose() {
     _ptzIpCtrl.dispose();
     _ptzPortCtrl.dispose();
+    _ptzPreviewUrlCtrl.dispose();
     super.dispose();
   }
 
@@ -42,10 +50,11 @@ class _ProductionTabState extends State<ProductionTab> {
       host: _ptzIpCtrl.text.trim(),
       port: port,
       transport: _ptzTransport,
+      previewUrl: _ptzPreviewUrlCtrl.text.trim(),
     );
     setState(() => _showPtzSettings = false);
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Konfigurasi kamera PTZ (VISCA) disimpan')),
+      const SnackBar(content: Text('Konfigurasi kamera PTZ (VISCA & Preview) disimpan')),
     );
   }
 
@@ -81,6 +90,7 @@ class _ProductionTabState extends State<ProductionTab> {
                       if (!_showPtzSettings) {
                         _ptzIpCtrl.text = controller.ptzHost;
                         _ptzPortCtrl.text = '${controller.ptzPort}';
+                        _ptzPreviewUrlCtrl.text = controller.ptzPreviewUrl;
                         _ptzTransport = controller.ptzTransport;
                       }
                       _showPtzSettings = !_showPtzSettings;
@@ -101,7 +111,7 @@ class _ProductionTabState extends State<ProductionTab> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'VISCA over IP Camera Setup (Same Wi-Fi / LAN)',
+                        'VISCA over IP Camera & Preview Setup',
                         style: TextStyle(
                           color: BroadcastColors.textSecondary,
                           fontSize: 11.5,
@@ -135,6 +145,15 @@ class _ProductionTabState extends State<ProductionTab> {
                             ),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _ptzPreviewUrlCtrl,
+                        keyboardType: TextInputType.url,
+                        decoration: const InputDecoration(
+                          labelText: 'Direct PTZ Snapshot URL (opsional)',
+                          hintText: 'http://192.168.2.170/snapshot.jpg',
+                        ),
                       ),
                       const SizedBox(height: 8),
                       Wrap(
@@ -177,13 +196,17 @@ class _ProductionTabState extends State<ProductionTab> {
                           ),
                           onPressed: _savePtzConfig,
                           icon: const Icon(Icons.save_rounded, size: 18),
-                          label: const Text('Simpan IP Kamera PTZ'),
+                          label: const Text('Simpan Konfigurasi PTZ'),
                         ),
                       ),
                     ],
                   ),
                 ),
               ],
+              const SizedBox(height: 12),
+
+              // LIVE VIDEO PREVIEW MONITOR RIGHT ABOVE THE PTZ D-PAD
+              _PtzLivePreviewMonitor(controller: controller),
               const SizedBox(height: 12),
 
               // Directional Arrow D-Pad + Zoom Controls
@@ -198,148 +221,148 @@ class _ProductionTabState extends State<ProductionTab> {
                         fit: BoxFit.scaleDown,
                         child: SizedBox(
                           width: 204,
-                        child: Column(
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                _PtzArrowKey(
-                                  icon: Icons.north_west_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.upLeft,
-                                  isDiagonal: true,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.upLeft),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                                const SizedBox(width: 6),
-                                _PtzArrowKey(
-                                  icon: Icons.keyboard_arrow_up_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.up,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.up),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                                const SizedBox(width: 6),
-                                _PtzArrowKey(
-                                  icon: Icons.north_east_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.upRight,
-                                  isDiagonal: true,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.upRight),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                _PtzArrowKey(
-                                  icon: Icons.keyboard_arrow_left_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.left,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.left),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                                const SizedBox(width: 6),
-                                // Center HOME button
-                                Material(
-                                  color: BroadcastColors.purpleAccent
-                                      .withValues(alpha: 0.22),
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: InkWell(
+                          child: Column(
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  _PtzArrowKey(
+                                    icon: Icons.north_west_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.upLeft,
+                                    isDiagonal: true,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.upLeft),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _PtzArrowKey(
+                                    icon: Icons.keyboard_arrow_up_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.up,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.up),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _PtzArrowKey(
+                                    icon: Icons.north_east_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.upRight,
+                                    isDiagonal: true,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.upRight),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  _PtzArrowKey(
+                                    icon: Icons.keyboard_arrow_left_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.left,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.left),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  // Center HOME button
+                                  Material(
+                                    color: BroadcastColors.purpleAccent
+                                        .withValues(alpha: 0.22),
                                     borderRadius: BorderRadius.circular(12),
-                                    onTap: () {
-                                      HapticFeedback.mediumImpact();
-                                      controller.ptzHome();
-                                    },
-                                    child: Container(
-                                      width: 62,
-                                      height: 56,
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(12),
-                                        border: Border.all(
-                                          color: BroadcastColors.purpleAccent,
-                                          width: 1.4,
-                                        ),
-                                      ),
-                                      child: const Column(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Icon(
-                                            Icons.home_rounded,
-                                            size: 18,
-                                            color: BroadcastColors.textPrimary,
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(12),
+                                      onTap: () {
+                                        HapticFeedback.mediumImpact();
+                                        controller.ptzHome();
+                                      },
+                                      child: Container(
+                                        width: 62,
+                                        height: 56,
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: BroadcastColors.purpleAccent,
+                                            width: 1.4,
                                           ),
-                                          Text(
-                                            'HOME',
-                                            style: TextStyle(
-                                              fontSize: 9.5,
-                                              fontWeight: FontWeight.w900,
+                                        ),
+                                        child: const Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            Icon(
+                                              Icons.home_rounded,
+                                              size: 18,
                                               color: BroadcastColors.textPrimary,
                                             ),
-                                          ),
-                                        ],
+                                            Text(
+                                              'HOME',
+                                              style: TextStyle(
+                                                fontSize: 9.5,
+                                                fontWeight: FontWeight.w900,
+                                                color: BroadcastColors.textPrimary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(width: 6),
-                                _PtzArrowKey(
-                                  icon: Icons.keyboard_arrow_right_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.right,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.right),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                _PtzArrowKey(
-                                  icon: Icons.south_west_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.downLeft,
-                                  isDiagonal: true,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.downLeft),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                                const SizedBox(width: 6),
-                                _PtzArrowKey(
-                                  icon: Icons.keyboard_arrow_down_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.down,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.down),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                                const SizedBox(width: 6),
-                                _PtzArrowKey(
-                                  icon: Icons.south_east_rounded,
-                                  isActive: controller.ptzActiveDirection ==
-                                      PtzDirection.downRight,
-                                  isDiagonal: true,
-                                  onPressStart: () =>
-                                      controller.ptzMove(PtzDirection.downRight),
-                                  onPressEnd: controller.ptzStop,
-                                ),
-                              ],
-                            ),
-                          ],
+                                  const SizedBox(width: 6),
+                                  _PtzArrowKey(
+                                    icon: Icons.keyboard_arrow_right_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.right,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.right),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  _PtzArrowKey(
+                                    icon: Icons.south_west_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.downLeft,
+                                    isDiagonal: true,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.downLeft),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _PtzArrowKey(
+                                    icon: Icons.keyboard_arrow_down_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.down,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.down),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _PtzArrowKey(
+                                    icon: Icons.south_east_rounded,
+                                    isActive: controller.ptzActiveDirection ==
+                                        PtzDirection.downRight,
+                                    isDiagonal: true,
+                                    onPressStart: () =>
+                                        controller.ptzMove(PtzDirection.downRight),
+                                    onPressEnd: controller.ptzStop,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
                   const SizedBox(width: 10),
                   // Zoom In / Zoom Out Column
                   Expanded(
@@ -372,7 +395,7 @@ class _ProductionTabState extends State<ProductionTab> {
               ),
               const SizedBox(height: 12),
 
-              // Speed Sliders
+              // Speed Slider
               Row(
                 children: [
                   const Text(
@@ -647,6 +670,364 @@ class _ProductionTabState extends State<ProductionTab> {
       },
     );
   }
+}
+
+/// Live 16:9 PTZ Camera Video Preview Monitor placed directly above the D-Pad.
+/// Supports gapless auto-refreshing frames from YoloBox Ultra (port 8080) or
+/// a direct PTZ Camera HTTP Snapshot URL, plus an interactive Demo viewfinder.
+class _PtzLivePreviewMonitor extends StatefulWidget {
+  final YoloBoxController controller;
+
+  const _PtzLivePreviewMonitor({required this.controller});
+
+  @override
+  State<_PtzLivePreviewMonitor> createState() => _PtzLivePreviewMonitorState();
+}
+
+class _PtzLivePreviewMonitorState extends State<_PtzLivePreviewMonitor> {
+  Timer? _refreshTimer;
+  Uint8List? _frameBytes;
+  bool _previewPlaying = true;
+  bool _fetching = false;
+  bool _lastFetchFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _startPreviewTimer();
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
+  void _startPreviewTimer() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer.periodic(
+      const Duration(milliseconds: 600),
+      (_) => unawaited(_fetchNextFrame()),
+    );
+  }
+
+  Future<void> _fetchNextFrame() async {
+    if (!_previewPlaying || _fetching || !mounted) return;
+    final url = widget.controller.activePtzPreviewImageUrl;
+    if (url == null || url.isEmpty) return;
+
+    _fetching = true;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final sep = url.contains('?') ? '&' : '?';
+      final uri = Uri.parse('$url${sep}_t=${DateTime.now().millisecondsSinceEpoch}');
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 2));
+      req.headers.set('Accept', 'image/jpeg,image/png,*/*');
+      final res = await req.close().timeout(const Duration(seconds: 2));
+      if (res.statusCode == HttpStatus.ok) {
+        final bytes = await consolidateHttpClientResponseBytes(res);
+        if (mounted && bytes.isNotEmpty) {
+          setState(() {
+            _frameBytes = bytes;
+            _lastFetchFailed = false;
+          });
+        }
+      } else {
+        if (mounted) setState(() => _lastFetchFailed = true);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _lastFetchFailed = true);
+    } finally {
+      client.close(force: true);
+      _fetching = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    final selectedSlot = ctrl.ptzPreviewSourceSlot;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Preview Source Bar
+        Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: (_previewPlaying && (ctrl.isConnected || ctrl.isPtzConfigured))
+                    ? BroadcastColors.tallyProgram.withValues(alpha: 0.2)
+                    : BroadcastColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: (_previewPlaying && (ctrl.isConnected || ctrl.isPtzConfigured))
+                      ? BroadcastColors.tallyProgram
+                      : BroadcastColors.border,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.videocam_rounded,
+                    size: 12,
+                    color: _previewPlaying
+                        ? BroadcastColors.tallyProgram
+                        : BroadcastColors.textMuted,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _previewPlaying ? 'LIVE PREVIEW' : 'PAUSED',
+                    style: TextStyle(
+                      color: _previewPlaying
+                          ? BroadcastColors.textPrimary
+                          : BroadcastColors.textMuted,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Container(
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: BroadcastColors.bg,
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(color: BroadcastColors.border),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<int>(
+                    isExpanded: true,
+                    dropdownColor: BroadcastColors.surfaceElevated,
+                    value: selectedSlot,
+                    style: const TextStyle(
+                      color: BroadcastColors.textPrimary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    items: [
+                      const DropdownMenuItem<int>(
+                        value: 0,
+                        child: Text('YoloBox: Active Program (PGM)'),
+                      ),
+                      ...ctrl.sources.map(
+                        (s) => DropdownMenuItem<int>(
+                          value: s.slotIndex,
+                          child: Text('YoloBox IN ${s.slotIndex}: ${s.name}'),
+                        ),
+                      ),
+                      const DropdownMenuItem<int>(
+                        value: -1,
+                        child: Text('Direct PTZ Camera URL'),
+                      ),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) {
+                        setState(() {
+                          _frameBytes = null;
+                          _lastFetchFailed = false;
+                        });
+                        ctrl.setPtzPreviewSourceSlot(val);
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            IconButton(
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              tooltip: _previewPlaying ? 'Pause Preview' : 'Resume Preview',
+              icon: Icon(
+                _previewPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                size: 20,
+                color: BroadcastColors.accentCyan,
+              ),
+              onPressed: () => setState(() => _previewPlaying = !_previewPlaying),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+
+        // 16:9 Viewfinder Frame
+        AspectRatio(
+          aspectRatio: 16 / 9,
+          child: Container(
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: const Color(0xFF06080D),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: ctrl.ptzActiveDirection != PtzDirection.stop
+                    ? BroadcastColors.purpleAccent
+                    : BroadcastColors.border,
+                width: ctrl.ptzActiveDirection != PtzDirection.stop ? 1.8 : 1,
+              ),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (ctrl.isDemoMode)
+                  _DemoPtzViewfinder(
+                    direction: ctrl.ptzActiveDirection,
+                    preset: ctrl.activePtzPreset,
+                  )
+                else if (_frameBytes != null)
+                  Image.memory(
+                    _frameBytes!,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                  )
+                else
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _lastFetchFailed
+                                ? Icons.videocam_off_outlined
+                                : Icons.live_tv_rounded,
+                            size: 30,
+                            color: BroadcastColors.textMuted,
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            _lastFetchFailed
+                                ? 'Menunggu frame preview kamera...\nPastikan YoloBox (port 8080) atau Snapshot URL kamera aktif.'
+                                : 'PTZ Camera Live Preview\nPilih input YoloBox atau isi Snapshot URL di ikon gear (⚙)',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: BroadcastColors.textMuted,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                // Subtle Broadcast Crosshair Overlay
+                IgnorePointer(
+                  child: Center(
+                    child: Icon(
+                      Icons.add_rounded,
+                      size: 22,
+                      color: Colors.white.withValues(alpha: 0.28),
+                    ),
+                  ),
+                ),
+
+                // Active movement / preset HUD badge
+                Positioned(
+                  left: 8,
+                  bottom: 8,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      ctrl.ptzActiveDirection != PtzDirection.stop
+                          ? 'MOVING: ${ctrl.ptzActiveDirection.name.toUpperCase()} · SPD ${ctrl.ptzPanTiltSpeed}'
+                          : 'PRESET P${ctrl.activePtzPreset} · SPD ${ctrl.ptzPanTiltSpeed}',
+                      style: const TextStyle(
+                        color: BroadcastColors.textPrimary,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DemoPtzViewfinder extends StatelessWidget {
+  final PtzDirection direction;
+  final int preset;
+
+  const _DemoPtzViewfinder({
+    required this.direction,
+    required this.preset,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: RadialGradient(
+          colors: [Color(0xFF1F2A44), Color(0xFF0A0F1A)],
+          radius: 0.9,
+        ),
+      ),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.videocam_rounded,
+              color: BroadcastColors.accentCyan,
+              size: 30,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'DEMO PTZ CAM · PRESET P$preset',
+              style: const TextStyle(
+                color: BroadcastColors.textPrimary,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.6,
+              ),
+            ),
+            Text(
+              direction == PtzDirection.stop
+                  ? 'Tahan panah D-Pad di bawah untuk uji gerak'
+                  : 'PAN/TILT → ${direction.name.toUpperCase()}',
+              style: const TextStyle(
+                color: BroadcastColors.accentCyan,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Future<Uint8List> consolidateHttpClientResponseBytes(
+  HttpClientResponse response,
+) async {
+  final chunks = <List<int>>[];
+  int totalLength = 0;
+  await for (final chunk in response) {
+    chunks.add(chunk);
+    totalLength += chunk.length;
+  }
+  final result = Uint8List(totalLength);
+  int offset = 0;
+  for (final chunk in chunks) {
+    result.setRange(offset, offset + chunk.length, chunk);
+    offset += chunk.length;
+  }
+  return result;
 }
 
 class _PtzArrowKey extends StatelessWidget {

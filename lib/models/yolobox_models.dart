@@ -244,6 +244,20 @@ class DiscoveredDevice {
   });
 }
 
+class DiscoveredRelayHost {
+  final String ip;
+  final int port;
+  final int connectedClients;
+  final String? yoloboxIp;
+
+  const DiscoveredRelayHost({
+    required this.ip,
+    this.port = 8990,
+    this.connectedClients = 0,
+    this.yoloboxIp,
+  });
+}
+
 class ProtocolLogEntry {
   final DateTime timestamp;
   final String source; // 'WS-8889', 'WEB-8887', 'SCAN', 'DEMO'

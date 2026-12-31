@@ -470,14 +470,81 @@ class _ConnectionTabState extends State<ConnectionTab> {
               ),
               const SizedBox(height: 10),
               // Client Join Block (HP 2 / HP 3)
-              const Text(
-                'HP 2 / Tablet — Gabung sebagai Client ke HP 1:',
-                style: TextStyle(
-                  color: BroadcastColors.textSecondary,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                ),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'HP 2 / Tablet — Gabung sebagai Client ke HP 1:',
+                      style: TextStyle(
+                        color: BroadcastColors.textSecondary,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 28),
+                    ),
+                    onPressed: ctrl.isScanning
+                        ? null
+                        : () => ctrl.scanLocalNetwork(autoConnect: true),
+                    icon: const Icon(Icons.radar_rounded, size: 15),
+                    label: const Text(
+                      'Auto Scan Host',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
               ),
+              if (ctrl.discoveredRelayHosts.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                for (final relayHost in ctrl.discoveredRelayHosts)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    decoration: BoxDecoration(
+                      color: BroadcastColors.surfaceElevated,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: BroadcastColors.accentCyan.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: ListTile(
+                      dense: true,
+                      leading: const Icon(
+                        Icons.smartphone_rounded,
+                        color: BroadcastColors.accentCyan,
+                      ),
+                      title: Text(
+                        'HP Host: ${relayHost.ip}:${relayHost.port}',
+                        style: const TextStyle(
+                          color: BroadcastColors.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      subtitle: Text(
+                        'YoloBox: ${relayHost.yoloboxIp?.isNotEmpty == true ? relayHost.yoloboxIp : '-'} · ${relayHost.connectedClients} Client',
+                        style: const TextStyle(
+                          color: BroadcastColors.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                      trailing: FilledButton(
+                        onPressed: () {
+                          _relayHostIpCtrl.text = relayHost.ip;
+                          _relayPortCtrl.text = '${relayHost.port}';
+                          ctrl.connectRelayClient(
+                            relayHost.ip,
+                            port: relayHost.port,
+                          );
+                        },
+                        child: const Text('Gabung'),
+                      ),
+                    ),
+                  ),
+              ],
               const SizedBox(height: 6),
               Row(
                 children: [
@@ -486,9 +553,11 @@ class _ConnectionTabState extends State<ConnectionTab> {
                     child: TextField(
                       controller: _relayHostIpCtrl,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: 'IP HP 1 (Host)',
-                        hintText: 'Contoh: 192.168.2.105',
+                        hintText: ctrl.discoveredRelayHosts.isNotEmpty
+                            ? ctrl.discoveredRelayHosts.first.ip
+                            : 'Auto-scan atau ketik IP HP 1',
                       ),
                     ),
                   ),
@@ -523,11 +592,15 @@ class _ConnectionTabState extends State<ConnectionTab> {
                         if (ctrl.isRelayClientConnected) {
                           ctrl.disconnectRelayClient();
                         } else {
-                          final ip = _relayHostIpCtrl.text.trim();
+                          var ip = _relayHostIpCtrl.text.trim();
+                          if (ip.isEmpty && ctrl.discoveredRelayHosts.isNotEmpty) {
+                            ip = ctrl.discoveredRelayHosts.first.ip;
+                            _relayHostIpCtrl.text = ip;
+                          }
                           if (ip.isEmpty) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
-                                content: Text('Masukkan IP Wi-Fi HP 1 (Host)'),
+                                content: Text('Tap Auto Scan Host atau masukkan IP HP 1'),
                               ),
                             );
                             return;

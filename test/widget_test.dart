@@ -6,7 +6,7 @@ import 'package:yolobox_ultra_controller/state/yolobox_controller.dart';
 
 void main() {
   test('YoloBoxController Demo Mode full switcher workflow', () async {
-    final ctrl = YoloBoxController();
+    final ctrl = YoloBoxController(autoDiscoverOnStart: false);
     addTearDown(ctrl.dispose);
 
     await ctrl.enterDemoMode();
@@ -87,6 +87,7 @@ void main() {
     await tester.tap(find.text('Production'));
     await tester.pump();
     expect(find.text('PTZ Camera Control'), findsOneWidget);
+    expect(find.text('LIVE PREVIEW'), findsOneWidget);
     expect(find.text('HOME'), findsOneWidget);
     expect(find.text('ZOOM IN'), findsOneWidget);
   });
