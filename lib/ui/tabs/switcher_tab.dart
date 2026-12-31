@@ -28,11 +28,7 @@ class SwitcherTab extends StatelessWidget {
         return ListView(
           padding: const EdgeInsets.all(12),
           children: [
-            // 1. PROGRAM / PREVIEW Summary + TAKE Director Bar
-            _DirectorControlDeck(controller: controller, isWide: width >= 640),
-            const SizedBox(height: 12),
-
-            // 2. 10 Video Sources Multiview Grid
+            // 1. 10 Video Sources Multiview Grid
             StudioCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -40,9 +36,7 @@ class SwitcherTab extends StatelessWidget {
                   SectionHeader(
                     icon: Icons.grid_view_rounded,
                     title: 'Video Sources (1–10)',
-                    subtitle: controller.switchMethod == 0
-                        ? 'Director Mode: Tap untuk Preview, tekan TAKE untuk ke Program'
-                        : 'Direct Mode: Tap langsung switch ke Program',
+                    subtitle: 'Tap source untuk langsung switch ke Program (PGM)',
                     trailing: _TallyLegend(),
                   ),
                   const SizedBox(height: 12),
@@ -69,7 +63,7 @@ class SwitcherTab extends StatelessWidget {
             ),
             const SizedBox(height: 12),
 
-            // 3. Transitions + Auto Switch & HDMI Outputs (Responsive 2-col on tablet)
+            // 2. Transitions + Auto Switch & HDMI Outputs (Responsive 2-col on tablet)
             if (isTablet)
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -94,203 +88,6 @@ class SwitcherTab extends StatelessWidget {
           ],
         );
       },
-    );
-  }
-}
-
-class _DirectorControlDeck extends StatelessWidget {
-  final YoloBoxController controller;
-  final bool isWide;
-
-  const _DirectorControlDeck({
-    required this.controller,
-    required this.isWide,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final pgmName = controller.activeProgramSource?.name ?? 'None';
-    final pvwName = controller.activePreviewSource?.name ?? 'None';
-
-    final busMonitors = Row(
-      children: [
-        Expanded(
-          child: _BusReadout(
-            badge: 'PGM',
-            label: pgmName,
-            color: BroadcastColors.tallyProgram,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: _BusReadout(
-            badge: 'PVW',
-            label: pvwName,
-            color: BroadcastColors.tallyPreview,
-          ),
-        ),
-      ],
-    );
-
-    final takeButton = Material(
-      color: BroadcastColors.tallyProgram,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () {
-          HapticFeedback.heavyImpact();
-          controller.triggerPreviewToProgram();
-        },
-        child: Container(
-          height: 54,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            gradient: const LinearGradient(
-              colors: [Color(0xFFEF4444), Color(0xFFB91C1C)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: BroadcastColors.tallyProgram.withValues(alpha: 0.35),
-                blurRadius: 14,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.swap_horiz_rounded, color: Colors.white, size: 22),
-              SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  'TAKE (PVW → PGM)',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 0.6,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    final modeRow = Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        // Switch Method: PVW->PGM vs Direct
-        _SegmentedChipGroup(
-          label: 'Switch',
-          options: YoloLabels.switchMethods,
-          selectedIndex: controller.switchMethod,
-          activeColor: BroadcastColors.accentCyan,
-          onSelect: controller.setSwitchMethod,
-        ),
-        // Director Transition: Cut / Fade / Wipe
-        _SegmentedChipGroup(
-          label: 'Take FX',
-          options: YoloLabels.directorTransitionMethods,
-          selectedIndex: controller.directorTransitionMethod,
-          activeColor: BroadcastColors.tallyPreview,
-          onSelect: controller.setDirectorTransitionMethod,
-        ),
-        TactilePad(
-          label: 'Program Max',
-          icon: Icons.fullscreen_rounded,
-          isActive: controller.isProgramMax,
-          activeColor: BroadcastColors.accentCyan,
-          minHeight: 38,
-          onTap: controller.triggerProgramMax,
-        ),
-      ],
-    );
-
-    return StudioCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (isWide)
-            Row(
-              children: [
-                Expanded(flex: 3, child: busMonitors),
-                const SizedBox(width: 12),
-                Expanded(flex: 2, child: takeButton),
-              ],
-            )
-          else ...[
-            busMonitors,
-            const SizedBox(height: 10),
-            takeButton,
-          ],
-          const SizedBox(height: 10),
-          modeRow,
-        ],
-      ),
-    );
-  }
-}
-
-class _BusReadout extends StatelessWidget {
-  final String badge;
-  final String label;
-  final Color color;
-
-  const _BusReadout({
-    required this.badge,
-    required this.label,
-    required this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: color.withValues(alpha: 0.55)),
-      ),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: color,
-              borderRadius: BorderRadius.circular(5),
-            ),
-            child: Text(
-              badge,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: BroadcastColors.textPrimary,
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -373,6 +170,7 @@ class _VideoSourceTile extends StatelessWidget {
                 Image.network(
                   source.thumbnailUrl!,
                   fit: BoxFit.cover,
+                  gaplessPlayback: true,
                   errorBuilder: (_, _, _) => const SizedBox.shrink(),
                 ),
               // Subtle dark scrim for text legibility
@@ -647,14 +445,12 @@ class _AutoAndOutputsCard extends StatelessWidget {
 }
 
 class _SegmentedChipGroup extends StatelessWidget {
-  final String? label;
   final List<String> options;
   final int selectedIndex;
   final Color activeColor;
   final ValueChanged<int> onSelect;
 
   const _SegmentedChipGroup({
-    this.label,
     required this.options,
     required this.selectedIndex,
     required this.activeColor,
@@ -675,18 +471,6 @@ class _SegmentedChipGroup extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (label != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Text(
-                  label!,
-                  style: const TextStyle(
-                    color: BroadcastColors.textMuted,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
             ...List.generate(options.length, (i) {
               final selected = selectedIndex == i;
               return InkWell(

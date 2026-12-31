@@ -59,7 +59,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('YoloControl Ultra'), findsOneWidget);
-    expect(find.text('TAKE (PVW → PGM)'), findsOneWidget);
+    expect(find.text('Video Sources (1–10)'), findsOneWidget);
 
     await tester.tap(find.text('Demo'));
     await tester.pump();
@@ -83,7 +83,7 @@ void main() {
     await tester.pump();
 
     expect(find.byType(NavigationRail), findsOneWidget);
-    expect(find.text('TAKE (PVW → PGM)'), findsOneWidget);
+    expect(find.text('Video Sources (1–10)'), findsOneWidget);
 
     await tester.tap(find.text('Production'));
     await tester.pump();

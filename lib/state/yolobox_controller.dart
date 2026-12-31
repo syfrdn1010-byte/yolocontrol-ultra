@@ -1645,6 +1645,10 @@ class YoloBoxController extends ChangeNotifier {
     return bytes != null && bytes.isNotEmpty ? Uint8List.fromList(bytes) : null;
   }
 
+  // Short-lived per-slot frame cache on Host so Relay Clients never get blank
+  // frames when YoloBox Ultra briefly lags or drops a concurrent thumbnail fetch.
+  final Map<String, ({List<int> bytes, DateTime fetchedAt})> _previewCache = {};
+
   Future<List<int>?> _fetchPreviewBytesForSlot(
     int slot,
     String? customUrl,
@@ -1674,23 +1678,42 @@ class YoloBoxController extends ChangeNotifier {
 
     if (targetUrl == null || targetUrl.isEmpty) return null;
 
-    if (useYoloAuth && _webClient != null) {
-      return _webClient!.fetchImageBytes(targetUrl);
+    final cacheKey = '$slot|$targetUrl';
+    final cached = _previewCache[cacheKey];
+    if (cached != null &&
+        DateTime.now().difference(cached.fetchedAt) <
+            const Duration(milliseconds: 800)) {
+      return cached.bytes;
     }
 
-    final sep = targetUrl.contains('?') ? '&' : '?';
-    return _simpleHttpGetBytes(
-      Uri.parse('$targetUrl${sep}_t=${DateTime.now().millisecondsSinceEpoch}'),
-    );
+    List<int>? fresh;
+    if (useYoloAuth && _webClient != null) {
+      fresh = await _webClient!.fetchImageBytes(targetUrl);
+    } else {
+      final sep = targetUrl.contains('?') ? '&' : '?';
+      fresh = await _simpleHttpGetBytes(
+        Uri.parse('$targetUrl${sep}_t=${DateTime.now().millisecondsSinceEpoch}'),
+      );
+    }
+
+    if (fresh != null && fresh.isNotEmpty) {
+      _previewCache[cacheKey] = (bytes: fresh, fetchedAt: DateTime.now());
+      return fresh;
+    }
+
+    // Fallback to last known good frame so Relay Client preview never flickers blank!
+    return cached?.bytes;
   }
 
   Future<List<int>?> _simpleHttpGetBytes(Uri uri) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 2);
+      ..connectionTimeout = const Duration(milliseconds: 3500);
     try {
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 2));
+      final req = await client
+          .getUrl(uri)
+          .timeout(const Duration(milliseconds: 3500));
       req.headers.set('Accept', 'image/jpeg,image/png,*/*');
-      final res = await req.close().timeout(const Duration(seconds: 2));
+      final res = await req.close().timeout(const Duration(milliseconds: 3500));
       if (res.statusCode != HttpStatus.ok) return null;
       final builder = BytesBuilder(copy: false);
       await for (final chunk in res) {
@@ -1958,15 +1981,25 @@ class YoloBoxController extends ChangeNotifier {
     }
 
     if (data['sources'] is List) {
+      final relayHostIp = _relayClient.hostIp;
+      final relayPort = _relayClient.port;
       _sources = (data['sources'] as List).whereType<Map>().map((s) {
         final tallyIdx = (s['tally'] is int) ? s['tally'] as int : 0;
+        final slotIndex = (s['slotIndex'] as int?) ?? 1;
+        final origThumb = s['thumbnailUrl']?.toString();
+        final proxiedThumb = (origThumb != null &&
+                origThumb.isNotEmpty &&
+                relayHostIp != null &&
+                relayHostIp.isNotEmpty)
+            ? 'http://$relayHostIp:$relayPort/preview?slot=$slotIndex'
+            : origThumb;
         return VideoSource(
-          slotIndex: (s['slotIndex'] as int?) ?? 1,
+          slotIndex: slotIndex,
           directorId: s['directorId']?.toString(),
           name: s['name']?.toString() ?? 'Source',
           tally: SourceTallyState.values[
               tallyIdx.clamp(0, SourceTallyState.values.length - 1)],
-          thumbnailUrl: s['thumbnailUrl']?.toString(),
+          thumbnailUrl: proxiedThumb,
         );
       }).toList();
     }
