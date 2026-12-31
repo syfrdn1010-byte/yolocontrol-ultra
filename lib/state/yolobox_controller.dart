@@ -418,15 +418,10 @@ class YoloBoxController extends ChangeNotifier {
     _connectionStatus = ConnectionStatus.connecting;
     notifyListeners();
 
-    // Connect both engines concurrently
+    // Connect both engines concurrently.
+    // Multi-HP Host Server will start automatically once YoloBox connection succeeds.
     unawaited(_wsClient.connect(cleanHost, port: controlPort));
     _startWebControlPolling();
-
-    // Automatically enable Multi-HP Host Server on HP 1 so HP 2+ can auto-join
-    // without kicking YoloBox Ultra's single Web Control session.
-    if (!_relayServer.isRunning) {
-      unawaited(startRelayHost());
-    }
   }
 
   Future<void> disconnect() async {
@@ -436,6 +431,9 @@ class YoloBoxController extends ChangeNotifier {
     _webClient = null;
     _webControlConnected = false;
     await _wsClient.disconnect(manual: true);
+    if (_relayServer.isRunning) {
+      await _relayServer.stop();
+    }
     _connectionStatus = ConnectionStatus.disconnected;
     notifyListeners();
   }
@@ -466,9 +464,11 @@ class YoloBoxController extends ChangeNotifier {
     _localWifiIp = await LanScanner.getLocalIpv4();
     _appendLog(
       'SCAN',
-      'Scanning Wi-Fi LAN (IP HP ini: ${_localWifiIp ?? 'unknown'}) untuk YoloBox & HP Host...',
+      'Scanning Wi-Fi LAN (IP HP ini: ${_localWifiIp ?? 'unknown'}) untuk HP Host & YoloBox...',
     );
     notifyListeners();
+
+    bool autoJoinedHost = false;
 
     try {
       final result = await LanScanner.scanSubnet(
@@ -494,32 +494,42 @@ class YoloBoxController extends ChangeNotifier {
             'Ditemukan HP Host aktif: ${host.ip}:${host.port} (YoloBox: ${host.yoloboxIp ?? '-'})',
           );
           notifyListeners();
+
+          // HP ke-2+: langsung auto-konek sebagai Relay Client begitu HP Host ditemukan!
+          if (autoConnect &&
+              !autoJoinedHost &&
+              !_disposed &&
+              !isConnected &&
+              !_isDemoMode) {
+            autoJoinedHost = true;
+            _appendLog(
+              'RELAY',
+              'Auto-Connect: Langsung gabung ke HP Host ${host.ip}:${host.port} sebagai Relay Client!',
+            );
+            unawaited(connectRelayClient(host.ip, port: host.port));
+          }
         },
       );
 
       _appendLog(
         'SCAN',
-        'Scan selesai — ${result.yoloboxDevices.length} YoloBox, ${result.relayHosts.length} HP Host ditemukan.',
+        'Scan selesai — ${result.relayHosts.length} HP Host, ${result.yoloboxDevices.length} YoloBox ditemukan.',
       );
 
-      if (autoConnect && !_disposed && !isConnected && !_isDemoMode) {
-        if (result.relayHosts.isNotEmpty) {
-          // Priority 1: Another phone is already Host for the YoloBox -> auto-join as Client!
-          final hostPhone = result.relayHosts.first;
-          _appendLog(
-            'RELAY',
-            'Auto-Connect: Sudah ada HP Host (${hostPhone.ip}) — otomatis gabung sebagai Client!',
-          );
-          unawaited(connectRelayClient(hostPhone.ip, port: hostPhone.port));
-        } else if (result.yoloboxDevices.isNotEmpty) {
-          // Priority 2: No Host phone yet -> connect directly to YoloBox & become Host!
-          final yolo = result.yoloboxDevices.first;
-          _appendLog(
-            'SCAN',
-            'Auto-Connect: Langsung terhubung ke YoloBox Ultra (${yolo.ip}) & aktifkan mode Host!',
-          );
-          unawaited(connectToDevice(host: yolo.ip));
-        }
+      // Jika belum ada HP Host di jaringan & ditemukan YoloBox -> HP ini jadi HP pertama (Host)
+      if (autoConnect &&
+          !autoJoinedHost &&
+          !_disposed &&
+          !isConnected &&
+          !_isDemoMode &&
+          result.relayHosts.isEmpty &&
+          result.yoloboxDevices.isNotEmpty) {
+        final yolo = result.yoloboxDevices.first;
+        _appendLog(
+          'SCAN',
+          'Auto-Connect: Belum ada HP Host — konek pertama ke YoloBox Ultra (${yolo.ip})!',
+        );
+        unawaited(connectToDevice(host: yolo.ip));
       }
     } catch (e) {
       _appendLog('SCAN', 'Scan error: $e', isError: true);
@@ -640,6 +650,10 @@ class YoloBoxController extends ChangeNotifier {
     }
     if (_wsClient.isConnected || _webControlConnected) {
       _connectionStatus = ConnectionStatus.connected;
+      // HP pertama yang berhasil konek ke YoloBox langsung otomatis Start Host!
+      if (!_relayServer.isRunning && !_isRelayClientMode) {
+        unawaited(startRelayHost());
+      }
       return;
     }
     _connectionStatus = _ws8889Status;
@@ -1701,9 +1715,9 @@ class YoloBoxController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Press-and-hold PTZ arrow handler with 2-second Cruise Lock:
-  /// - Hold < 2s then release -> momentary move, stops immediately on release.
-  /// - Hold >= 2s -> locks continuous movement even after finger is released.
+  /// Press-and-hold PTZ arrow handler with 1-second Cruise Lock:
+  /// - Hold < 1s then release -> momentary move, stops immediately on release.
+  /// - Hold >= 1s -> locks continuous movement even after finger is released.
   /// - While locked, pressing any direction arrow again unlocks & sends STOP.
   void onPtzArrowPressStart(
     PtzDirection direction, {
@@ -1724,7 +1738,7 @@ class YoloBoxController extends ChangeNotifier {
     _suppressNextPtzRelease = false;
     unawaited(ptzMove(direction));
 
-    _ptzLockTimer = Timer(const Duration(seconds: 2), () {
+    _ptzLockTimer = Timer(const Duration(seconds: 1), () {
       if (_disposed) return;
       _ptzLockedDirection = direction;
       onLocked?.call();

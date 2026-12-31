@@ -93,21 +93,21 @@ void main() {
     expect(find.text('ZOOM IN'), findsOneWidget);
   });
 
-  test('PTZ 2-second hold locks direction until arrow is pressed again', () async {
+  test('PTZ 1-second hold locks direction until arrow is pressed again', () async {
     final ctrl = YoloBoxController(autoDiscoverOnStart: false);
     addTearDown(ctrl.dispose);
     await ctrl.enterDemoMode();
 
-    // Short hold (< 2s) stops immediately on release
+    // Short hold (< 1s) stops immediately on release
     ctrl.onPtzArrowPressStart(PtzDirection.left);
     expect(ctrl.ptzActiveDirection, PtzDirection.left);
     expect(ctrl.isPtzDirectionLocked, isFalse);
     ctrl.onPtzArrowPressEnd();
     expect(ctrl.ptzActiveDirection, PtzDirection.stop);
 
-    // Long hold (>= 2s) locks direction and keeps moving on release
+    // Long hold (>= 1s) locks direction and keeps moving on release
     ctrl.onPtzArrowPressStart(PtzDirection.right);
-    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
     expect(ctrl.isPtzDirectionLocked, isTrue);
     expect(ctrl.ptzLockedDirection, PtzDirection.right);
 

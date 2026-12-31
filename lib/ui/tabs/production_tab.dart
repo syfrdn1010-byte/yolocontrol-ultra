@@ -989,7 +989,7 @@ class _PtzLivePreviewMonitorState extends State<_PtzLivePreviewMonitor> {
                       ctrl.isPtzDirectionLocked
                           ? 'LOCKED: ${ctrl.ptzLockedDirection.name.toUpperCase()} · TEKAN PANAH UNTUK STOP'
                           : ctrl.ptzActiveDirection != PtzDirection.stop
-                              ? 'MOVING: ${ctrl.ptzActiveDirection.name.toUpperCase()} · TAHAN 2s LOCK'
+                              ? 'MOVING: ${ctrl.ptzActiveDirection.name.toUpperCase()} · TAHAN 1s LOCK'
                               : 'PRESET P${ctrl.activePtzPreset} · SPD ${ctrl.ptzPanTiltSpeed}',
                       style: TextStyle(
                         color: ctrl.isPtzDirectionLocked
@@ -1049,7 +1049,7 @@ class _DemoPtzViewfinder extends StatelessWidget {
             ),
             Text(
               direction == PtzDirection.stop
-                  ? 'Tahan panah 2 detik untuk Cruise Lock'
+                  ? 'Tahan panah 1 detik untuk Cruise Lock'
                   : 'PAN/TILT → ${direction.name.toUpperCase()}',
               style: const TextStyle(
                 color: BroadcastColors.accentCyan,
