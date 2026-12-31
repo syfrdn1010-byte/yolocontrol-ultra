@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import '../protocol/yolobox_constants.dart';
 import 'yunxi_ws_client.dart';
@@ -293,6 +294,37 @@ class WebControlClient {
         await ws?.close();
       } catch (_) {}
       httpClient.close();
+    }
+  }
+
+  String? get cookieHeader => _buildCookieHeader();
+
+  /// Fetches JPEG/PNG bytes using the authenticated Web Control session cookie & Origin.
+  Future<List<int>?> fetchImageBytes(String url) async {
+    final httpClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final sep = url.contains('?') ? '&' : '?';
+      final uri = Uri.parse('$url${sep}_t=${DateTime.now().millisecondsSinceEpoch}');
+      final req = await httpClient.getUrl(uri).timeout(const Duration(seconds: 2));
+      req.headers.set('Accept', 'image/jpeg,image/png,*/*');
+      req.headers.set('Origin', WebControlEndpoints.origin);
+      final cookie = _buildCookieHeader();
+      if (cookie != null) {
+        req.headers.set('Cookie', cookie);
+      }
+      final res = await req.close().timeout(const Duration(seconds: 2));
+      if (res.statusCode != HttpStatus.ok) return null;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in res) {
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
+      return bytes.isEmpty ? null : bytes;
+    } catch (_) {
+      return null;
+    } finally {
+      httpClient.close(force: true);
     }
   }
 

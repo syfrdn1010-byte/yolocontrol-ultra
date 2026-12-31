@@ -23,6 +23,7 @@ class MultiPhoneRelayServer {
   void Function(int clientCount)? onClientCountChanged;
   Map<String, dynamic> Function()? buildStateSnapshot;
   String Function()? getYoloboxIp;
+  Future<List<int>?> Function(int slot, String? customUrl)? fetchPreviewBytes;
   LogCallback? onLog;
 
   bool get isRunning => _server != null;
@@ -43,6 +44,28 @@ class MultiPhoneRelayServer {
             _handleClient(socket);
           } catch (e) {
             onLog?.call('RELAY', 'Client upgrade error: $e', isError: true);
+          }
+        } else if (request.uri.path == '/preview') {
+          try {
+            final slot = int.tryParse(request.uri.queryParameters['slot'] ?? '0') ?? 0;
+            final customUrl = request.uri.queryParameters['url'];
+            final bytes = await fetchPreviewBytes?.call(slot, customUrl);
+            if (bytes != null && bytes.isNotEmpty) {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType('image', 'jpeg')
+                ..headers.set('Cache-Control', 'no-store')
+                ..add(bytes);
+              await request.response.close();
+            } else {
+              request.response
+                ..statusCode = HttpStatus.noContent
+                ..close();
+            }
+          } catch (_) {
+            request.response
+              ..statusCode = HttpStatus.badGateway
+              ..close();
           }
         } else {
           request.response

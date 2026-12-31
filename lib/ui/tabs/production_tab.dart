@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -230,29 +229,44 @@ class _ProductionTabState extends State<ProductionTab> {
                                     icon: Icons.north_west_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.upLeft,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.upLeft,
                                     isDiagonal: true,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.upLeft),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.upLeft,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                   const SizedBox(width: 6),
                                   _PtzArrowKey(
                                     icon: Icons.keyboard_arrow_up_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.up,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.up,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.up),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.up,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                   const SizedBox(width: 6),
                                   _PtzArrowKey(
                                     icon: Icons.north_east_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.upRight,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.upRight,
                                     isDiagonal: true,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.upRight),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.upRight,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                 ],
                               ),
@@ -264,21 +278,33 @@ class _ProductionTabState extends State<ProductionTab> {
                                     icon: Icons.keyboard_arrow_left_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.left,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.left,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.left),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.left,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                   const SizedBox(width: 6),
-                                  // Center HOME button
+                                  // Center HOME / STOP button
                                   Material(
-                                    color: BroadcastColors.purpleAccent
-                                        .withValues(alpha: 0.22),
+                                    color: controller.isPtzDirectionLocked
+                                        ? BroadcastColors.warningAmber
+                                            .withValues(alpha: 0.28)
+                                        : BroadcastColors.purpleAccent
+                                            .withValues(alpha: 0.22),
                                     borderRadius: BorderRadius.circular(12),
                                     child: InkWell(
                                       borderRadius: BorderRadius.circular(12),
                                       onTap: () {
                                         HapticFeedback.mediumImpact();
-                                        controller.ptzHome();
+                                        if (controller.isPtzDirectionLocked) {
+                                          controller.ptzStop();
+                                        } else {
+                                          controller.ptzHome();
+                                        }
                                       },
                                       child: Container(
                                         width: 62,
@@ -286,25 +312,35 @@ class _ProductionTabState extends State<ProductionTab> {
                                         decoration: BoxDecoration(
                                           borderRadius: BorderRadius.circular(12),
                                           border: Border.all(
-                                            color: BroadcastColors.purpleAccent,
+                                            color: controller.isPtzDirectionLocked
+                                                ? BroadcastColors.warningAmber
+                                                : BroadcastColors.purpleAccent,
                                             width: 1.4,
                                           ),
                                         ),
-                                        child: const Column(
+                                        child: Column(
                                           mainAxisAlignment:
                                               MainAxisAlignment.center,
                                           children: [
                                             Icon(
-                                              Icons.home_rounded,
+                                              controller.isPtzDirectionLocked
+                                                  ? Icons.stop_rounded
+                                                  : Icons.home_rounded,
                                               size: 18,
-                                              color: BroadcastColors.textPrimary,
+                                              color: controller.isPtzDirectionLocked
+                                                  ? BroadcastColors.warningAmber
+                                                  : BroadcastColors.textPrimary,
                                             ),
                                             Text(
-                                              'HOME',
+                                              controller.isPtzDirectionLocked
+                                                  ? 'STOP'
+                                                  : 'HOME',
                                               style: TextStyle(
                                                 fontSize: 9.5,
                                                 fontWeight: FontWeight.w900,
-                                                color: BroadcastColors.textPrimary,
+                                                color: controller.isPtzDirectionLocked
+                                                    ? BroadcastColors.warningAmber
+                                                    : BroadcastColors.textPrimary,
                                               ),
                                             ),
                                           ],
@@ -317,9 +353,14 @@ class _ProductionTabState extends State<ProductionTab> {
                                     icon: Icons.keyboard_arrow_right_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.right,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.right,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.right),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.right,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                 ],
                               ),
@@ -331,29 +372,44 @@ class _ProductionTabState extends State<ProductionTab> {
                                     icon: Icons.south_west_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.downLeft,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.downLeft,
                                     isDiagonal: true,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.downLeft),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.downLeft,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                   const SizedBox(width: 6),
                                   _PtzArrowKey(
                                     icon: Icons.keyboard_arrow_down_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.down,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.down,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.down),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.down,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                   const SizedBox(width: 6),
                                   _PtzArrowKey(
                                     icon: Icons.south_east_rounded,
                                     isActive: controller.ptzActiveDirection ==
                                         PtzDirection.downRight,
+                                    isLocked: controller.ptzLockedDirection ==
+                                        PtzDirection.downRight,
                                     isDiagonal: true,
                                     onPressStart: () =>
-                                        controller.ptzMove(PtzDirection.downRight),
-                                    onPressEnd: controller.ptzStop,
+                                        controller.onPtzArrowPressStart(
+                                      PtzDirection.downRight,
+                                      onLocked: HapticFeedback.heavyImpact,
+                                    ),
+                                    onPressEnd: controller.onPtzArrowPressEnd,
                                   ),
                                 ],
                               ),
@@ -713,33 +769,23 @@ class _PtzLivePreviewMonitorState extends State<_PtzLivePreviewMonitor> {
 
   Future<void> _fetchNextFrame() async {
     if (!_previewPlaying || _fetching || !mounted) return;
-    final url = widget.controller.activePtzPreviewImageUrl;
-    if (url == null || url.isEmpty) return;
+    if (widget.controller.isDemoMode) return;
 
     _fetching = true;
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 2);
     try {
-      final sep = url.contains('?') ? '&' : '?';
-      final uri = Uri.parse('$url${sep}_t=${DateTime.now().millisecondsSinceEpoch}');
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 2));
-      req.headers.set('Accept', 'image/jpeg,image/png,*/*');
-      final res = await req.close().timeout(const Duration(seconds: 2));
-      if (res.statusCode == HttpStatus.ok) {
-        final bytes = await consolidateHttpClientResponseBytes(res);
-        if (mounted && bytes.isNotEmpty) {
-          setState(() {
-            _frameBytes = bytes;
-            _lastFetchFailed = false;
-          });
-        }
+      final bytes = await widget.controller.fetchPtzPreviewFrameBytes();
+      if (!mounted) return;
+      if (bytes != null && bytes.isNotEmpty) {
+        setState(() {
+          _frameBytes = bytes;
+          _lastFetchFailed = false;
+        });
       } else {
-        if (mounted) setState(() => _lastFetchFailed = true);
+        setState(() => _lastFetchFailed = true);
       }
     } catch (_) {
       if (mounted) setState(() => _lastFetchFailed = true);
     } finally {
-      client.close(force: true);
       _fetching = false;
     }
   }
@@ -927,22 +973,28 @@ class _PtzLivePreviewMonitorState extends State<_PtzLivePreviewMonitor> {
                   ),
                 ),
 
-                // Active movement / preset HUD badge
+                // Active movement / Cruise Lock / preset HUD badge
                 Positioned(
                   left: 8,
                   bottom: 8,
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                     decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.65),
+                      color: ctrl.isPtzDirectionLocked
+                          ? BroadcastColors.warningAmber.withValues(alpha: 0.9)
+                          : Colors.black.withValues(alpha: 0.65),
                       borderRadius: BorderRadius.circular(6),
                     ),
                     child: Text(
-                      ctrl.ptzActiveDirection != PtzDirection.stop
-                          ? 'MOVING: ${ctrl.ptzActiveDirection.name.toUpperCase()} · SPD ${ctrl.ptzPanTiltSpeed}'
-                          : 'PRESET P${ctrl.activePtzPreset} · SPD ${ctrl.ptzPanTiltSpeed}',
-                      style: const TextStyle(
-                        color: BroadcastColors.textPrimary,
+                      ctrl.isPtzDirectionLocked
+                          ? 'LOCKED: ${ctrl.ptzLockedDirection.name.toUpperCase()} · TEKAN PANAH UNTUK STOP'
+                          : ctrl.ptzActiveDirection != PtzDirection.stop
+                              ? 'MOVING: ${ctrl.ptzActiveDirection.name.toUpperCase()} · TAHAN 2s LOCK'
+                              : 'PRESET P${ctrl.activePtzPreset} · SPD ${ctrl.ptzPanTiltSpeed}',
+                      style: TextStyle(
+                        color: ctrl.isPtzDirectionLocked
+                            ? Colors.black
+                            : BroadcastColors.textPrimary,
                         fontSize: 10,
                         fontWeight: FontWeight.w800,
                       ),
@@ -997,7 +1049,7 @@ class _DemoPtzViewfinder extends StatelessWidget {
             ),
             Text(
               direction == PtzDirection.stop
-                  ? 'Tahan panah D-Pad di bawah untuk uji gerak'
+                  ? 'Tahan panah 2 detik untuk Cruise Lock'
                   : 'PAN/TILT → ${direction.name.toUpperCase()}',
               style: const TextStyle(
                 color: BroadcastColors.accentCyan,
@@ -1012,27 +1064,10 @@ class _DemoPtzViewfinder extends StatelessWidget {
   }
 }
 
-Future<Uint8List> consolidateHttpClientResponseBytes(
-  HttpClientResponse response,
-) async {
-  final chunks = <List<int>>[];
-  int totalLength = 0;
-  await for (final chunk in response) {
-    chunks.add(chunk);
-    totalLength += chunk.length;
-  }
-  final result = Uint8List(totalLength);
-  int offset = 0;
-  for (final chunk in chunks) {
-    result.setRange(offset, offset + chunk.length, chunk);
-    offset += chunk.length;
-  }
-  return result;
-}
-
 class _PtzArrowKey extends StatelessWidget {
   final IconData icon;
   final bool isActive;
+  final bool isLocked;
   final bool isDiagonal;
   final VoidCallback onPressStart;
   final VoidCallback onPressEnd;
@@ -1040,6 +1075,7 @@ class _PtzArrowKey extends StatelessWidget {
   const _PtzArrowKey({
     required this.icon,
     required this.isActive,
+    this.isLocked = false,
     this.isDiagonal = false,
     required this.onPressStart,
     required this.onPressEnd,
@@ -1047,6 +1083,11 @@ class _PtzArrowKey extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final activeColor = isLocked
+        ? BroadcastColors.warningAmber
+        : BroadcastColors.purpleAccent;
+    final highlighted = isActive || isLocked;
+
     return GestureDetector(
       onTapDown: (_) {
         HapticFeedback.lightImpact();
@@ -1059,21 +1100,19 @@ class _PtzArrowKey extends StatelessWidget {
         width: 62,
         height: 56,
         decoration: BoxDecoration(
-          color: isActive
-              ? BroadcastColors.purpleAccent.withValues(alpha: 0.35)
+          color: highlighted
+              ? activeColor.withValues(alpha: 0.35)
               : BroadcastColors.surfaceElevated,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: isActive
-                ? BroadcastColors.purpleAccent
-                : BroadcastColors.border,
-            width: isActive ? 1.8 : 1,
+            color: highlighted ? activeColor : BroadcastColors.border,
+            width: highlighted ? 1.8 : 1,
           ),
         ),
         child: Icon(
           icon,
           size: isDiagonal ? 20 : 30,
-          color: isActive
+          color: highlighted
               ? Colors.white
               : (isDiagonal
                   ? BroadcastColors.textMuted

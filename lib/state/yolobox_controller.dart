@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -37,6 +39,9 @@ class YoloBoxController extends ChangeNotifier {
   int _ptzPanTiltSpeed = 10;
   int _ptzZoomSpeed = 4;
   PtzDirection _ptzActiveDirection = PtzDirection.stop;
+  PtzDirection _ptzLockedDirection = PtzDirection.stop;
+  Timer? _ptzLockTimer;
+  bool _suppressNextPtzRelease = false;
   String _ptzPreviewUrl = '';
   // 0 = Follow Active Program, 1..10 = Specific YoloBox Source, -1 = Direct PTZ Camera Snapshot URL
   int _ptzPreviewSourceSlot = 0;
@@ -115,6 +120,7 @@ class YoloBoxController extends ChangeNotifier {
     _relayServer.onLog = _appendLog;
     _relayServer.buildStateSnapshot = _buildRelaySnapshot;
     _relayServer.getYoloboxIp = () => _host;
+    _relayServer.fetchPreviewBytes = _fetchPreviewBytesForSlot;
     _relayServer.onCommand = _handleRelayCommand;
     _relayServer.onClientCountChanged = (count) {
       _relayConnectedClients = count;
@@ -177,6 +183,8 @@ class YoloBoxController extends ChangeNotifier {
   int get ptzPanTiltSpeed => _ptzPanTiltSpeed;
   int get ptzZoomSpeed => _ptzZoomSpeed;
   PtzDirection get ptzActiveDirection => _ptzActiveDirection;
+  PtzDirection get ptzLockedDirection => _ptzLockedDirection;
+  bool get isPtzDirectionLocked => _ptzLockedDirection != PtzDirection.stop;
   String get ptzPreviewUrl => _ptzPreviewUrl;
   int get ptzPreviewSourceSlot => _ptzPreviewSourceSlot;
 
@@ -1586,6 +1594,103 @@ class YoloBoxController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Fetches live preview image bytes for BOTH standalone/Host phones
+  /// (using authenticated Web Control session cookies) AND Relay Client phones
+  /// (proxied through HP 1's `/preview` HTTP endpoint on port 8990).
+  Future<Uint8List?> fetchPtzPreviewFrameBytes() async {
+    if (_isDemoMode) return null;
+
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      final hostIp = _relayClient.hostIp;
+      final port = _relayClient.port;
+      if (hostIp == null || hostIp.isEmpty) return null;
+
+      final query = <String, String>{
+        'slot': '$_ptzPreviewSourceSlot',
+        '_t': '${DateTime.now().millisecondsSinceEpoch}',
+      };
+      if (_ptzPreviewSourceSlot == -1 && _ptzPreviewUrl.trim().isNotEmpty) {
+        query['url'] = _ptzPreviewUrl.trim();
+      }
+      final uri = Uri(
+        scheme: 'http',
+        host: hostIp,
+        port: port,
+        path: '/preview',
+        queryParameters: query,
+      );
+      final raw = await _simpleHttpGetBytes(uri);
+      if (raw != null && raw.isNotEmpty) return Uint8List.fromList(raw);
+      return null;
+    }
+
+    final bytes = await _fetchPreviewBytesForSlot(
+      _ptzPreviewSourceSlot,
+      _ptzPreviewUrl.trim().isNotEmpty ? _ptzPreviewUrl.trim() : null,
+    );
+    return bytes != null && bytes.isNotEmpty ? Uint8List.fromList(bytes) : null;
+  }
+
+  Future<List<int>?> _fetchPreviewBytesForSlot(
+    int slot,
+    String? customUrl,
+  ) async {
+    String? targetUrl;
+    bool useYoloAuth = false;
+
+    if (slot == -1) {
+      if (customUrl != null && customUrl.trim().isNotEmpty) {
+        targetUrl = customUrl.trim();
+      } else if (_ptzPreviewUrl.trim().isNotEmpty) {
+        targetUrl = _ptzPreviewUrl.trim();
+      } else if (_ptzClient.host.trim().isNotEmpty) {
+        targetUrl = 'http://${_ptzClient.host.trim()}/snapshot.jpg';
+      }
+    } else if (slot == 0) {
+      targetUrl = activeProgramSource?.thumbnailUrl ??
+          (_sources.isNotEmpty ? _sources.first.thumbnailUrl : null);
+      useYoloAuth = true;
+    } else {
+      final idx = slot - 1;
+      if (idx >= 0 && idx < _sources.length) {
+        targetUrl = _sources[idx].thumbnailUrl;
+        useYoloAuth = true;
+      }
+    }
+
+    if (targetUrl == null || targetUrl.isEmpty) return null;
+
+    if (useYoloAuth && _webClient != null) {
+      return _webClient!.fetchImageBytes(targetUrl);
+    }
+
+    final sep = targetUrl.contains('?') ? '&' : '?';
+    return _simpleHttpGetBytes(
+      Uri.parse('$targetUrl${sep}_t=${DateTime.now().millisecondsSinceEpoch}'),
+    );
+  }
+
+  Future<List<int>?> _simpleHttpGetBytes(Uri uri) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 2));
+      req.headers.set('Accept', 'image/jpeg,image/png,*/*');
+      final res = await req.close().timeout(const Duration(seconds: 2));
+      if (res.statusCode != HttpStatus.ok) return null;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in res) {
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
+      return bytes.isEmpty ? null : bytes;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   void setPtzPanTiltSpeed(int speed) {
     _ptzPanTiltSpeed = speed.clamp(1, 24);
     notifyListeners();
@@ -1596,8 +1701,63 @@ class YoloBoxController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Press-and-hold PTZ arrow handler with 2-second Cruise Lock:
+  /// - Hold < 2s then release -> momentary move, stops immediately on release.
+  /// - Hold >= 2s -> locks continuous movement even after finger is released.
+  /// - While locked, pressing any direction arrow again unlocks & sends STOP.
+  void onPtzArrowPressStart(
+    PtzDirection direction, {
+    VoidCallback? onLocked,
+  }) {
+    _ptzLockTimer?.cancel();
+    _ptzLockTimer = null;
+
+    if (_ptzLockedDirection != PtzDirection.stop) {
+      // Already in continuous Cruise Lock -> tap any arrow to STOP!
+      _ptzLockedDirection = PtzDirection.stop;
+      _suppressNextPtzRelease = true;
+      _appendLog('PTZ', 'Cruise Lock dihentikan (STOP)');
+      unawaited(ptzStop());
+      return;
+    }
+
+    _suppressNextPtzRelease = false;
+    unawaited(ptzMove(direction));
+
+    _ptzLockTimer = Timer(const Duration(seconds: 2), () {
+      if (_disposed) return;
+      _ptzLockedDirection = direction;
+      onLocked?.call();
+      _appendLog(
+        'PTZ',
+        'LOCKED: ${direction.name.toUpperCase()} — terus bergerak, tekan panah lagi untuk STOP',
+      );
+      notifyListeners();
+    });
+  }
+
+  void onPtzArrowPressEnd() {
+    _ptzLockTimer?.cancel();
+    _ptzLockTimer = null;
+
+    if (_suppressNextPtzRelease) {
+      _suppressNextPtzRelease = false;
+      return;
+    }
+
+    // If held >= 2 seconds (Cruise Lock active), keep moving continuously!
+    if (_ptzLockedDirection != PtzDirection.stop) {
+      return;
+    }
+
+    unawaited(ptzStop());
+  }
+
   Future<void> ptzMove(PtzDirection direction) async {
     _ptzActiveDirection = direction;
+    if (direction == PtzDirection.stop) {
+      _ptzLockedDirection = PtzDirection.stop;
+    }
     notifyListeners();
 
     if (_isRelayClientMode && _relayClient.isConnected) {
@@ -1627,6 +1787,9 @@ class YoloBoxController extends ChangeNotifier {
   Future<void> ptzStop() => ptzMove(PtzDirection.stop);
 
   Future<void> ptzHome() async {
+    _ptzLockTimer?.cancel();
+    _ptzLockTimer = null;
+    _ptzLockedDirection = PtzDirection.stop;
     _ptzActiveDirection = PtzDirection.stop;
     notifyListeners();
 
@@ -1953,6 +2116,7 @@ class YoloBoxController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _ptzLockTimer?.cancel();
     _clockTimer?.cancel();
     _stopWebControlPolling();
     unawaited(_relayServer.stop());
