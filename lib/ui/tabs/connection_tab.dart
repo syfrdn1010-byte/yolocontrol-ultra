@@ -19,6 +19,8 @@ class _ConnectionTabState extends State<ConnectionTab> {
   late final TextEditingController _controlPortCtrl;
   late final TextEditingController _webPortCtrl;
   late final TextEditingController _httpPortCtrl;
+  late final TextEditingController _relayHostIpCtrl;
+  late final TextEditingController _relayPortCtrl;
 
   @override
   void initState() {
@@ -37,6 +39,12 @@ class _ConnectionTabState extends State<ConnectionTab> {
     _httpPortCtrl = TextEditingController(
       text: '${widget.controller.httpPort}',
     );
+    _relayHostIpCtrl = TextEditingController(
+      text: widget.controller.relayClientHost,
+    );
+    _relayPortCtrl = TextEditingController(
+      text: '${widget.controller.relayHostPort}',
+    );
   }
 
   @override
@@ -45,6 +53,8 @@ class _ConnectionTabState extends State<ConnectionTab> {
     _controlPortCtrl.dispose();
     _webPortCtrl.dispose();
     _httpPortCtrl.dispose();
+    _relayHostIpCtrl.dispose();
+    _relayPortCtrl.dispose();
     super.dispose();
   }
 
@@ -369,6 +379,179 @@ class _ConnectionTabState extends State<ConnectionTab> {
                     ),
                   ),
               ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 2.5 Multi-HP Collaboration (2+ HP kontrol 1 YoloBox Ultra bersamaan)
+        StudioCard(
+          borderColor: BroadcastColors.purpleAccent.withValues(alpha: 0.45),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SectionHeader(
+                icon: Icons.devices_rounded,
+                title: 'Multi-HP Control (2+ HP Bersamaan)',
+                subtitle:
+                    'HP 1 sebagai Host ke YoloBox, HP 2/3 gabung ke IP HP 1 tanpa saling tendang sesi',
+                iconColor: BroadcastColors.purpleAccent,
+              ),
+              const SizedBox(height: 12),
+              // Host Server Block (HP 1)
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: BroadcastColors.bg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: ctrl.isRelayHostRunning
+                        ? BroadcastColors.tallyMulti.withValues(alpha: 0.6)
+                        : BroadcastColors.borderSubtle,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'HP 1 — Mode Host Server',
+                                style: TextStyle(
+                                  color: BroadcastColors.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                ctrl.isRelayHostRunning
+                                    ? 'Aktif di ${ctrl.localWifiIp ?? 'Wi-Fi IP'}:${ctrl.relayHostPort} · ${ctrl.relayConnectedClients} HP Client terhubung'
+                                    : 'Aktifkan di HP yang sudah connect ke YoloBox Ultra',
+                                style: TextStyle(
+                                  color: ctrl.isRelayHostRunning
+                                      ? BroadcastColors.tallyMulti
+                                      : BroadcastColors.textMuted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: ctrl.isRelayHostRunning
+                                ? BroadcastColors.tallyProgram
+                                : BroadcastColors.purpleAccent,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () {
+                            if (ctrl.isRelayHostRunning) {
+                              ctrl.stopRelayHost();
+                            } else {
+                              final p = int.tryParse(_relayPortCtrl.text.trim()) ?? 8990;
+                              ctrl.startRelayHost(port: p);
+                            }
+                          },
+                          child: Text(
+                            ctrl.isRelayHostRunning ? 'Stop Host' : 'Start Host',
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              // Client Join Block (HP 2 / HP 3)
+              const Text(
+                'HP 2 / Tablet — Gabung sebagai Client ke HP 1:',
+                style: TextStyle(
+                  color: BroadcastColors.textSecondary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: _relayHostIpCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'IP HP 1 (Host)',
+                        hintText: 'Contoh: 192.168.2.105',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: TextField(
+                      controller: _relayPortCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Port',
+                        hintText: '8990',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: ctrl.isRelayClientConnected
+                            ? BroadcastColors.tallyProgram
+                            : BroadcastColors.accentCyan,
+                        foregroundColor: ctrl.isRelayClientConnected
+                            ? Colors.white
+                            : Colors.black,
+                      ),
+                      onPressed: () {
+                        if (ctrl.isRelayClientConnected) {
+                          ctrl.disconnectRelayClient();
+                        } else {
+                          final ip = _relayHostIpCtrl.text.trim();
+                          if (ip.isEmpty) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Masukkan IP Wi-Fi HP 1 (Host)'),
+                              ),
+                            );
+                            return;
+                          }
+                          final p = int.tryParse(_relayPortCtrl.text.trim()) ?? 8990;
+                          ctrl.connectRelayClient(ip, port: p);
+                        }
+                      },
+                      icon: Icon(
+                        ctrl.isRelayClientConnected
+                            ? Icons.link_off_rounded
+                            : Icons.group_add_rounded,
+                        size: 18,
+                      ),
+                      label: Text(
+                        ctrl.isRelayClientConnected
+                            ? 'Putuskan Client'
+                            : 'Gabung ke HP 1 (Host)',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ),

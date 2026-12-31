@@ -112,6 +112,9 @@ class WebControlClient {
   Future<Map<String, dynamic>?> getMixerList() =>
       _request(WebControlEndpoints.getMixerList);
 
+  Future<Map<String, dynamic>?> heartbeat() =>
+      _request(WebControlEndpoints.heartbeat, expectResponse: false);
+
   Future<void> sendOrder(String orderId, Map<String, dynamic> data) async {
     _log('Order -> $orderId: ${jsonEncode(data)}');
     await _request(

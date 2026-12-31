@@ -6,17 +6,36 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/yolobox_models.dart';
 import '../protocol/yolobox_constants.dart';
 import '../services/lan_scanner.dart';
+import '../services/multi_phone_relay.dart';
+import '../services/visca_ptz_client.dart';
 import '../services/web_control_client.dart';
 import '../services/yunxi_ws_client.dart';
 
 /// Unified state controller bridging YoloBox Ultra Control API (port 8889),
-/// Web Control API (port 8887 / 8080), LAN discovery, persistence, and Demo Mode.
+/// Web Control API (port 8887 / 8080), Multi-HP Relay, VISCA PTZ, LAN discovery,
+/// persistence, and Demo Mode.
 class YoloBoxController extends ChangeNotifier {
   static const String _prefsSavedDevicesKey = 'yolobox_saved_devices_v1';
   static const String _prefsLastHostKey = 'yolobox_last_host_v1';
+  static const String _prefsPtzHostKey = 'yolobox_ptz_host_v1';
+  static const String _prefsPtzPortKey = 'yolobox_ptz_port_v1';
+  static const String _prefsPtzTransportKey = 'yolobox_ptz_transport_v1';
 
   final YunxiWsClient _wsClient = YunxiWsClient();
   WebControlClient? _webClient;
+
+  // Multi-HP Relay (Host & Client)
+  final MultiPhoneRelayServer _relayServer = MultiPhoneRelayServer();
+  final MultiPhoneRelayClient _relayClient = MultiPhoneRelayClient();
+  bool _isRelayClientMode = false;
+  bool _relayClientConnected = false;
+  int _relayConnectedClients = 0;
+
+  // VISCA-over-IP PTZ Camera Controller
+  final ViscaPtzClient _ptzClient = ViscaPtzClient();
+  int _ptzPanTiltSpeed = 10;
+  int _ptzZoomSpeed = 4;
+  PtzDirection _ptzActiveDirection = PtzDirection.stop;
 
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
   ConnectionStatus _ws8889Status = ConnectionStatus.disconnected;
@@ -29,6 +48,7 @@ class YoloBoxController extends ChangeNotifier {
   int _httpPort = YoloBoxPorts.webControlHttp;
 
   Timer? _webPollTimer;
+  Timer? _webHeartbeatTimer;
   Timer? _clockTimer;
   bool _pollInFlight = false;
   bool _disposed = false;
@@ -37,6 +57,9 @@ class YoloBoxController extends ChangeNotifier {
   void notifyListeners() {
     if (!_disposed) {
       super.notifyListeners();
+      if (_relayServer.isRunning && _relayServer.clientCount > 0) {
+        _relayServer.broadcastState(_buildRelaySnapshot());
+      }
     }
   }
 
@@ -82,6 +105,24 @@ class YoloBoxController extends ChangeNotifier {
     _wsClient.onConnectionChange = _handleWsConnectionChange;
     _wsClient.onLog = _appendLog;
 
+    _ptzClient.onLog = _appendLog;
+
+    _relayServer.onLog = _appendLog;
+    _relayServer.buildStateSnapshot = _buildRelaySnapshot;
+    _relayServer.onCommand = _handleRelayCommand;
+    _relayServer.onClientCountChanged = (count) {
+      _relayConnectedClients = count;
+      notifyListeners();
+    };
+
+    _relayClient.onLog = _appendLog;
+    _relayClient.onStateReceived = _applyRelaySnapshot;
+    _relayClient.onConnectionChanged = (connected) {
+      _relayClientConnected = connected;
+      _recomputeConnectionStatus();
+      notifyListeners();
+    };
+
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (isLive || isRecording || _isDemoMode) {
         notifyListeners();
@@ -116,11 +157,34 @@ class YoloBoxController extends ChangeNotifier {
   bool get webControlConnected => _webControlConnected || _isDemoMode;
   bool get isDemoMode => _isDemoMode;
 
+  bool get isRelayHostRunning => _relayServer.isRunning;
+  int get relayHostPort => _relayServer.port;
+  int get relayConnectedClients => _relayConnectedClients;
+  bool get isRelayClientMode => _isRelayClientMode;
+  bool get isRelayClientConnected => _relayClientConnected;
+  String get relayClientHost => _relayClient.hostIp ?? '';
+
+  String get ptzHost => _ptzClient.host;
+  int get ptzPort => _ptzClient.port;
+  ViscaTransport get ptzTransport => _ptzClient.transport;
+  bool get isPtzConfigured => _ptzClient.isConfigured;
+  int get ptzPanTiltSpeed => _ptzPanTiltSpeed;
+  int get ptzZoomSpeed => _ptzZoomSpeed;
+  PtzDirection get ptzActiveDirection => _ptzActiveDirection;
+
   String get activeEngineSummary {
     if (_isDemoMode) return 'Simulator Mode';
-    if (_wsClient.isConnected && _webControlConnected) return 'Dual 8887+8889';
-    if (_webControlConnected) return 'Web 8887';
-    if (_wsClient.isConnected) return 'Control 8889';
+    if (_isRelayClientMode && _relayClientConnected) {
+      return 'Relay Client';
+    }
+    final hostTag = _relayServer.isRunning
+        ? ' · Host (${_relayConnectedClients}HP)'
+        : '';
+    if (_wsClient.isConnected && _webControlConnected) {
+      return 'Dual 8887+8889$hostTag';
+    }
+    if (_webControlConnected) return 'Web 8887$hostTag';
+    if (_wsClient.isConnected) return 'Control 8889$hostTag';
     return 'Offline';
   }
 
@@ -227,6 +291,20 @@ class YoloBoxController extends ChangeNotifier {
       final lastHost = prefs.getString(_prefsLastHostKey);
       if (lastHost != null && lastHost.isNotEmpty) {
         _host = lastHost;
+      }
+      final savedPtzHost = prefs.getString(_prefsPtzHostKey);
+      if (savedPtzHost != null && savedPtzHost.isNotEmpty) {
+        _ptzClient.host = savedPtzHost;
+      }
+      final savedPtzPort = prefs.getInt(_prefsPtzPortKey);
+      if (savedPtzPort != null && savedPtzPort > 0) {
+        _ptzClient.port = savedPtzPort;
+      }
+      final savedPtzTransport = prefs.getInt(_prefsPtzTransportKey);
+      if (savedPtzTransport != null &&
+          savedPtzTransport >= 0 &&
+          savedPtzTransport < ViscaTransport.values.length) {
+        _ptzClient.transport = ViscaTransport.values[savedPtzTransport];
       }
     } catch (_) {}
     notifyListeners();
@@ -459,6 +537,12 @@ class YoloBoxController extends ChangeNotifier {
       _connectionStatus = ConnectionStatus.demo;
       return;
     }
+    if (_isRelayClientMode) {
+      _connectionStatus = _relayClientConnected
+          ? ConnectionStatus.connected
+          : ConnectionStatus.disconnected;
+      return;
+    }
     if (_wsClient.isConnected || _webControlConnected) {
       _connectionStatus = ConnectionStatus.connected;
       return;
@@ -536,7 +620,7 @@ class YoloBoxController extends ChangeNotifier {
     notifyListeners();
   }
 
-  // --- Engine 2 (Port 8887) Polling ---
+  // --- Engine 2 (Port 8887) Polling & Heartbeat ---
 
   void _startWebControlPolling() {
     _stopWebControlPolling();
@@ -545,11 +629,22 @@ class YoloBoxController extends ChangeNotifier {
       const Duration(seconds: 3),
       (_) => unawaited(refreshWebControlData()),
     );
+    // Keep YoloBox Ultra Web Control session alive every 5s to prevent 10s idle drop
+    _webHeartbeatTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) {
+        if (_webClient != null && _webControlConnected && !_pollInFlight) {
+          unawaited(_webClient!.heartbeat().catchError((_) => null));
+        }
+      },
+    );
   }
 
   void _stopWebControlPolling() {
     _webPollTimer?.cancel();
     _webPollTimer = null;
+    _webHeartbeatTimer?.cancel();
+    _webHeartbeatTimer = null;
   }
 
   Future<void> refreshWebControlData() async {
@@ -694,6 +789,16 @@ class YoloBoxController extends ChangeNotifier {
     String description = '',
     bool optimistic = true,
   }) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('sendProperty', {
+        'property': property,
+        'value': value,
+        'group': group,
+        'description': description,
+      });
+      return;
+    }
+
     if (_isDemoMode) {
       _deviceStates[property] = value;
       _appendLog('DEMO', 'Action: $property = $value ($group)');
@@ -731,6 +836,10 @@ class YoloBoxController extends ChangeNotifier {
   // ===========================================================================
 
   Future<void> selectVideoSource(int slotIndex) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('selectVideoSource', {'slotIndex': slotIndex});
+      return;
+    }
     if (slotIndex < 1 || slotIndex > _sources.length) return;
     final src = _sources[slotIndex - 1];
 
@@ -846,6 +955,10 @@ class YoloBoxController extends ChangeNotifier {
   // ===========================================================================
 
   Future<void> toggleGoLive() async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('toggleGoLive');
+      return;
+    }
     final next = isLive ? 0 : 1;
     if (_isDemoMode) {
       _deviceStates[YoloProps.liveState] = next;
@@ -974,6 +1087,10 @@ class YoloBoxController extends ChangeNotifier {
   // ===========================================================================
 
   Future<void> toggleOverlay(int slotIndex) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('toggleOverlay', {'slotIndex': slotIndex});
+      return;
+    }
     if (slotIndex < 1 || slotIndex > _overlays.length) return;
     final item = _overlays[slotIndex - 1];
     final nextActive = !item.isActive;
@@ -1064,6 +1181,15 @@ class YoloBoxController extends ChangeNotifier {
     bool? isSelected,
     bool? afv,
   }) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('updateMixerChannel', {
+        'channelId': channelId,
+        'volume': volume,
+        'isSelected': isSelected,
+        'afv': afv,
+      });
+      return;
+    }
     final idx = _mixerChannels.indexWhere((c) => c.id == channelId);
     if (idx != -1) {
       final updated = List<MixerChannel>.from(_mixerChannels);
@@ -1303,16 +1429,348 @@ class YoloBoxController extends ChangeNotifier {
   }
 
   Future<void> selectPtzPosition(int position) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('selectPtzPosition', {'position': position});
+      return;
+    }
     final pos = position.clamp(1, 5);
     _activePtzPreset = pos;
     notifyListeners();
-    await _sendProperty(
-      property: YoloProps.ptzPosition(pos),
-      value: pos - 1,
-      group: YoloGroups.ptz,
-      description: 'PTZ Position $pos',
-      optimistic: false,
-    );
+    if (_ptzClient.isConfigured) {
+      unawaited(_ptzClient.recallPreset(pos));
+    }
+    if (_isDemoMode || _wsClient.isConnected) {
+      await _sendProperty(
+        property: YoloProps.ptzPosition(pos),
+        value: pos - 1,
+        group: YoloGroups.ptz,
+        description: 'PTZ Position $pos',
+        optimistic: false,
+      );
+    }
+  }
+
+  Future<void> savePtzPreset(int position) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('savePtzPreset', {'position': position});
+      return;
+    }
+    final pos = position.clamp(1, 5);
+    _activePtzPreset = pos;
+    notifyListeners();
+    if (_isDemoMode) {
+      _appendLog('DEMO', 'PTZ Preset $pos disimpan');
+      return;
+    }
+    if (_ptzClient.isConfigured) {
+      await _ptzClient.savePreset(pos);
+    } else {
+      _appendLog('PTZ', 'Isi IP Kamera PTZ (VISCA) dulu untuk menyimpan preset $pos');
+    }
+  }
+
+  Future<void> configurePtzCamera({
+    required String host,
+    required int port,
+    required ViscaTransport transport,
+  }) async {
+    _ptzClient.host = host.trim();
+    _ptzClient.port = port;
+    _ptzClient.transport = transport;
+    _appendLog('PTZ', 'PTZ Camera disimpan: ${_ptzClient.host}:${_ptzClient.port} (${transport.name})');
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsPtzHostKey, _ptzClient.host);
+      await prefs.setInt(_prefsPtzPortKey, _ptzClient.port);
+      await prefs.setInt(_prefsPtzTransportKey, transport.index);
+    } catch (_) {}
+  }
+
+  void setPtzPanTiltSpeed(int speed) {
+    _ptzPanTiltSpeed = speed.clamp(1, 24);
+    notifyListeners();
+  }
+
+  void setPtzZoomSpeed(int speed) {
+    _ptzZoomSpeed = speed.clamp(0, 7);
+    notifyListeners();
+  }
+
+  Future<void> ptzMove(PtzDirection direction) async {
+    _ptzActiveDirection = direction;
+    notifyListeners();
+
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('ptzMove', {
+        'direction': direction.index,
+        'speed': _ptzPanTiltSpeed,
+      });
+      return;
+    }
+
+    if (_isDemoMode) {
+      _appendLog('DEMO', 'PTZ Move: ${direction.name.toUpperCase()} (spd $_ptzPanTiltSpeed)');
+      return;
+    }
+
+    if (_ptzClient.isConfigured) {
+      await _ptzClient.panTilt(
+        direction,
+        panSpeed: _ptzPanTiltSpeed,
+        tiltSpeed: _ptzPanTiltSpeed.clamp(1, 20),
+      );
+    } else if (direction != PtzDirection.stop) {
+      _appendLog('PTZ', 'Masukkan IP Kamera PTZ (VISCA) untuk kontrol panah arah');
+    }
+  }
+
+  Future<void> ptzStop() => ptzMove(PtzDirection.stop);
+
+  Future<void> ptzHome() async {
+    _ptzActiveDirection = PtzDirection.stop;
+    notifyListeners();
+
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('ptzHome');
+      return;
+    }
+    if (_isDemoMode) {
+      _appendLog('DEMO', 'PTZ HOME');
+      return;
+    }
+    if (_ptzClient.isConfigured) {
+      await _ptzClient.home();
+    } else {
+      _appendLog('PTZ', 'Masukkan IP Kamera PTZ (VISCA) untuk tombol HOME');
+    }
+  }
+
+  Future<void> ptzZoom(PtzZoomAction action) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('ptzZoom', {
+        'action': action.index,
+        'speed': _ptzZoomSpeed,
+      });
+      return;
+    }
+    if (_isDemoMode) {
+      _appendLog('DEMO', 'PTZ Zoom: ${action.name.toUpperCase()} (spd $_ptzZoomSpeed)');
+      return;
+    }
+    if (_ptzClient.isConfigured) {
+      await _ptzClient.zoom(action, speed: _ptzZoomSpeed);
+    } else if (action != PtzZoomAction.stop) {
+      _appendLog('PTZ', 'Masukkan IP Kamera PTZ (VISCA) untuk Zoom In/Out');
+    }
+  }
+
+  // ===========================================================================
+  // 8. MULTI-HP RELAY (HOST / CLIENT) — 2+ HP KONTROL 1 YOLOBOX BERSAMAAN
+  // ===========================================================================
+
+  Future<bool> startRelayHost({int port = MultiPhoneRelayServer.defaultPort}) async {
+    if (_isRelayClientMode) {
+      await disconnectRelayClient();
+    }
+    _localWifiIp = await LanScanner.getLocalIpv4();
+    final ok = await _relayServer.start(port: port);
+    notifyListeners();
+    return ok;
+  }
+
+  Future<void> stopRelayHost() async {
+    await _relayServer.stop();
+    notifyListeners();
+  }
+
+  Future<bool> connectRelayClient(
+    String hostIp, {
+    int port = MultiPhoneRelayServer.defaultPort,
+  }) async {
+    await stopRelayHost();
+    await disconnect();
+    _isRelayClientMode = true;
+    _host = hostIp.trim();
+    notifyListeners();
+    final ok = await _relayClient.connect(hostIp, port: port);
+    if (!ok) {
+      _isRelayClientMode = false;
+      _recomputeConnectionStatus();
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<void> disconnectRelayClient() async {
+    _isRelayClientMode = false;
+    _relayClientConnected = false;
+    await _relayClient.disconnect();
+    _recomputeConnectionStatus();
+    notifyListeners();
+  }
+
+  Map<String, dynamic> _buildRelaySnapshot() {
+    return {
+      'host': _host,
+      'deviceStates': _deviceStates,
+      'homeScore': _homeScore,
+      'awayScore': _awayScore,
+      'activePtzPreset': _activePtzPreset,
+      'activeDeviceTab': _activeDeviceTab,
+      'sources': _sources
+          .map((s) => {
+                'slotIndex': s.slotIndex,
+                'directorId': s.directorId,
+                'name': s.name,
+                'tally': s.tally.index,
+                'thumbnailUrl': s.thumbnailUrl,
+              })
+          .toList(),
+      'overlays': _overlays
+          .map((o) => {
+                'slotIndex': o.slotIndex,
+                'materialId': o.materialId,
+                'name': o.name,
+                'isActive': o.isActive,
+              })
+          .toList(),
+      'mixerChannels': _mixerChannels
+          .map((m) => {
+                'id': m.id,
+                'name': m.name,
+                'volume': m.volume,
+                'isSelected': m.isSelected,
+                'afv': m.afv,
+              })
+          .toList(),
+      'telemetry': {
+        'deviceName': _telemetry.deviceName,
+        'serialNumber': _telemetry.serialNumber,
+        'firmwareVersion': _telemetry.firmwareVersion,
+        'softwareVersion': _telemetry.softwareVersion,
+        'battery': _telemetry.battery,
+        'bitrate': _telemetry.bitrate,
+        'fps': _telemetry.fps,
+        'cpu': _telemetry.cpu,
+        'memory': _telemetry.memory,
+        'temperature': _telemetry.temperature,
+        'upTime': _telemetry.uptime,
+        'wifi': {
+          'ssid': _telemetry.wifiSsid,
+          'ipv4Address': _telemetry.wifiIpv4,
+        },
+      },
+    };
+  }
+
+  void _applyRelaySnapshot(Map<String, dynamic> data) {
+    if (data['deviceStates'] is Map) {
+      _deviceStates
+        ..clear()
+        ..addAll((data['deviceStates'] as Map).map(
+          (k, v) => MapEntry(k.toString(), v is int ? v : int.tryParse('$v') ?? 0),
+        ));
+    }
+    if (data['homeScore'] is int) _homeScore = data['homeScore'] as int;
+    if (data['awayScore'] is int) _awayScore = data['awayScore'] as int;
+    if (data['activePtzPreset'] is int) {
+      _activePtzPreset = data['activePtzPreset'] as int;
+    }
+    if (data['activeDeviceTab'] is int) {
+      _activeDeviceTab = data['activeDeviceTab'] as int;
+    }
+
+    if (data['sources'] is List) {
+      _sources = (data['sources'] as List).whereType<Map>().map((s) {
+        final tallyIdx = (s['tally'] is int) ? s['tally'] as int : 0;
+        return VideoSource(
+          slotIndex: (s['slotIndex'] as int?) ?? 1,
+          directorId: s['directorId']?.toString(),
+          name: s['name']?.toString() ?? 'Source',
+          tally: SourceTallyState.values[
+              tallyIdx.clamp(0, SourceTallyState.values.length - 1)],
+          thumbnailUrl: s['thumbnailUrl']?.toString(),
+        );
+      }).toList();
+    }
+
+    if (data['overlays'] is List) {
+      _overlays = (data['overlays'] as List).whereType<Map>().map((o) {
+        return OverlayItem(
+          slotIndex: (o['slotIndex'] as int?) ?? 1,
+          materialId: o['materialId']?.toString(),
+          name: o['name']?.toString() ?? 'Overlay',
+          isActive: o['isActive'] == true,
+        );
+      }).toList();
+    }
+
+    if (data['mixerChannels'] is List) {
+      _mixerChannels = (data['mixerChannels'] as List).whereType<Map>().map((m) {
+        return MixerChannel(
+          id: m['id']?.toString() ?? 'ch',
+          name: m['name']?.toString() ?? 'Channel',
+          volume: (m['volume'] is num) ? (m['volume'] as num).toDouble() : 0.7,
+          isSelected: m['isSelected'] != false,
+          afv: m['afv'] == true,
+        );
+      }).toList();
+    }
+
+    if (data['telemetry'] is Map<String, dynamic>) {
+      _telemetry = DeviceTelemetry.fromJson(
+        data['telemetry'] as Map<String, dynamic>,
+      );
+    }
+
+    notifyListeners();
+  }
+
+  Future<void> _handleRelayCommand(
+    String command,
+    Map<String, dynamic> args,
+  ) async {
+    switch (command) {
+      case 'selectVideoSource':
+        await selectVideoSource((args['slotIndex'] as int?) ?? 1);
+      case 'toggleGoLive':
+        await toggleGoLive();
+      case 'toggleOverlay':
+        await toggleOverlay((args['slotIndex'] as int?) ?? 1);
+      case 'updateMixerChannel':
+        await updateMixerChannel(
+          args['channelId']?.toString() ?? '',
+          volume: (args['volume'] is num) ? (args['volume'] as num).toDouble() : null,
+          isSelected: args['isSelected'] is bool ? args['isSelected'] as bool : null,
+          afv: args['afv'] is bool ? args['afv'] as bool : null,
+        );
+      case 'switchDeviceTab':
+        await switchDeviceTab((args['tabId'] as int?) ?? 1);
+      case 'selectPtzPosition':
+        await selectPtzPosition((args['position'] as int?) ?? 1);
+      case 'savePtzPreset':
+        await savePtzPreset((args['position'] as int?) ?? 1);
+      case 'ptzMove':
+        final dirIdx = (args['direction'] as int?) ?? PtzDirection.stop.index;
+        if (args['speed'] is int) _ptzPanTiltSpeed = (args['speed'] as int).clamp(1, 24);
+        await ptzMove(PtzDirection.values[
+            dirIdx.clamp(0, PtzDirection.values.length - 1)]);
+      case 'ptzHome':
+        await ptzHome();
+      case 'ptzZoom':
+        final actIdx = (args['action'] as int?) ?? PtzZoomAction.stop.index;
+        if (args['speed'] is int) _ptzZoomSpeed = (args['speed'] as int).clamp(0, 7);
+        await ptzZoom(PtzZoomAction.values[
+            actIdx.clamp(0, PtzZoomAction.values.length - 1)]);
+      case 'sendProperty':
+        await _sendProperty(
+          property: args['property']?.toString() ?? '',
+          value: (args['value'] as int?) ?? 0,
+          group: args['group']?.toString() ?? '',
+          description: args['description']?.toString() ?? '',
+        );
+    }
   }
 
   Future<void> toggleLocalVideo() async {
@@ -1345,6 +1803,10 @@ class YoloBoxController extends ChangeNotifier {
   }
 
   Future<void> switchDeviceTab(int tabId) async {
+    if (_isRelayClientMode && _relayClient.isConnected) {
+      _relayClient.sendCommand('switchDeviceTab', {'tabId': tabId});
+      return;
+    }
     _activeDeviceTab = tabId;
     notifyListeners();
     if (_isDemoMode || _wsClient.isConnected) {
@@ -1394,6 +1856,8 @@ class YoloBoxController extends ChangeNotifier {
     _disposed = true;
     _clockTimer?.cancel();
     _stopWebControlPolling();
+    unawaited(_relayServer.stop());
+    unawaited(_relayClient.disconnect());
     unawaited(_wsClient.dispose());
     super.dispose();
   }

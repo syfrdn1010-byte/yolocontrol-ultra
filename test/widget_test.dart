@@ -69,6 +69,7 @@ void main() {
       await tester.pump();
     }
     expect(find.text('LAN Auto-Discovery (Wi-Fi Sama)'), findsOneWidget);
+    expect(find.text('Multi-HP Control (2+ HP Bersamaan)'), findsOneWidget);
   });
 
   testWidgets('YoloControlUltraApp renders NavigationRail on tablet (1280x800)',
@@ -82,5 +83,11 @@ void main() {
 
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.text('TAKE (PVW → PGM)'), findsOneWidget);
+
+    await tester.tap(find.text('Production'));
+    await tester.pump();
+    expect(find.text('PTZ Camera Control'), findsOneWidget);
+    expect(find.text('HOME'), findsOneWidget);
+    expect(find.text('ZOOM IN'), findsOneWidget);
   });
 }
