@@ -67,7 +67,7 @@ class YunxiWsClient {
   int get port => _port;
 
   static const Duration _connectionTimeout = Duration(seconds: 5);
-  static const Duration _reconnectInterval = Duration(seconds: 5);
+  static const Duration _reconnectInterval = Duration(seconds: 15);
   static const Duration _actionTimeout = Duration(seconds: 3);
 
   Future<void> connect(String host, {int port = YoloBoxPorts.controlWs}) async {

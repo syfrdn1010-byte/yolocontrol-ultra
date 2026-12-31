@@ -19,6 +19,7 @@ class YoloBoxController extends ChangeNotifier {
   WebControlClient? _webClient;
 
   ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
+  ConnectionStatus _ws8889Status = ConnectionStatus.disconnected;
   bool _webControlConnected = false;
   bool _isDemoMode = false;
 
@@ -111,8 +112,17 @@ class YoloBoxController extends ChangeNotifier {
   ConnectionStatus get connectionStatus => _connectionStatus;
   bool get isConnected =>
       _connectionStatus == ConnectionStatus.connected || _isDemoMode;
+  bool get controlApiConnected => _wsClient.isConnected || _isDemoMode;
   bool get webControlConnected => _webControlConnected || _isDemoMode;
   bool get isDemoMode => _isDemoMode;
+
+  String get activeEngineSummary {
+    if (_isDemoMode) return 'Simulator Mode';
+    if (_wsClient.isConnected && _webControlConnected) return 'Dual 8887+8889';
+    if (_webControlConnected) return 'Web 8887';
+    if (_wsClient.isConnected) return 'Control 8889';
+    return 'Offline';
+  }
 
   String get host => _host;
   int get controlPort => _controlPort;
@@ -444,11 +454,24 @@ class YoloBoxController extends ChangeNotifier {
     if (notify) notifyListeners();
   }
 
+  void _recomputeConnectionStatus() {
+    if (_isDemoMode) {
+      _connectionStatus = ConnectionStatus.demo;
+      return;
+    }
+    if (_wsClient.isConnected || _webControlConnected) {
+      _connectionStatus = ConnectionStatus.connected;
+      return;
+    }
+    _connectionStatus = _ws8889Status;
+  }
+
   // --- Engine 1 (Port 8889) Callbacks ---
 
   void _handleWsConnectionChange(ConnectionStatus status) {
     if (_isDemoMode) return;
-    _connectionStatus = status;
+    _ws8889Status = status;
+    _recomputeConnectionStatus();
     notifyListeners();
 
     if (status == ConnectionStatus.connected) {
@@ -556,10 +579,7 @@ class YoloBoxController extends ChangeNotifier {
           materials != null ||
           mixers != null;
       _webControlConnected = anyOk;
-
-      if (anyOk && _connectionStatus == ConnectionStatus.connecting) {
-        _connectionStatus = ConnectionStatus.connected;
-      }
+      _recomputeConnectionStatus();
 
       if (deviceStatus?['data'] is Map<String, dynamic>) {
         _telemetry = DeviceTelemetry.fromJson(
@@ -657,6 +677,8 @@ class YoloBoxController extends ChangeNotifier {
       notifyListeners();
     } catch (_) {
       _webControlConnected = false;
+      _recomputeConnectionStatus();
+      notifyListeners();
     } finally {
       _pollInFlight = false;
     }
@@ -675,6 +697,14 @@ class YoloBoxController extends ChangeNotifier {
       _deviceStates[property] = value;
       _appendLog('DEMO', 'Action: $property = $value ($group)');
       notifyListeners();
+      return;
+    }
+
+    if (!_wsClient.isConnected) {
+      _appendLog(
+        'INFO',
+        'Fitur "$description" memerlukan Control API (port $_controlPort). Saat ini hanya Web Control (port $_webControlPort) yang aktif di YoloBox.',
+      );
       return;
     }
 
@@ -724,22 +754,42 @@ class YoloBoxController extends ChangeNotifier {
       return;
     }
 
-    // Send on primary Control API (port 8889)
-    await _sendProperty(
-      property: YoloProps.source(slotIndex),
-      value: 0,
-      group: YoloGroups.videoSource,
-      description: src.name,
-      optimistic: false,
-    );
+    // If Control API (8889) is connected, use it first
+    if (_wsClient.isConnected) {
+      await _sendProperty(
+        property: YoloProps.source(slotIndex),
+        value: 0,
+        group: YoloGroups.videoSource,
+        description: src.name,
+        optimistic: false,
+      );
+      return;
+    }
 
-    // Fallback to Web Control order if Control API is disconnected
-    if (!_wsClient.isConnected && _webClient != null && src.directorId != null) {
-      await _webClient!.sendOrder(WebControlOrders.directorChange, {
-        'id': src.directorId,
-        'isSelected': true,
-      });
-      unawaited(refreshWebControlData());
+    // Otherwise route directly to Web Control API (port 8887)
+    if (_webClient != null && src.directorId != null) {
+      _sources = _sources.map((s) {
+        if (s.slotIndex == slotIndex) {
+          return s.copyWith(tally: SourceTallyState.program);
+        }
+        if (s.tally == SourceTallyState.program) {
+          return s.copyWith(tally: SourceTallyState.unselected);
+        }
+        return s;
+      }).toList();
+      notifyListeners();
+
+      try {
+        await _webClient!.sendOrder(WebControlOrders.directorChange, {
+          'id': src.directorId,
+          'isSelected': true,
+        });
+        unawaited(refreshWebControlData());
+      } catch (e) {
+        _appendLog('WEB-8887', 'Switch source error: $e', isError: true);
+      }
+    } else {
+      _appendLog('INFO', 'Source ${src.name} belum memiliki ID dari YoloBox');
     }
   }
 
@@ -804,20 +854,31 @@ class YoloBoxController extends ChangeNotifier {
       return;
     }
 
-    await _sendProperty(
-      property: YoloProps.liveState,
-      value: next,
-      group: YoloGroups.liveStreaming,
-      description: 'Go Live/Pause Live',
-    );
-    _liveStartTime = next == 1 ? DateTime.now() : null;
-
-    if (!_wsClient.isConnected && _webClient != null) {
-      await _webClient!.sendOrder(WebControlOrders.liveStatus, {
-        'status': next == 1 ? 'start' : 'stop',
-      });
+    if (_wsClient.isConnected) {
+      await _sendProperty(
+        property: YoloProps.liveState,
+        value: next,
+        group: YoloGroups.liveStreaming,
+        description: 'Go Live/Pause Live',
+      );
+      _liveStartTime = next == 1 ? DateTime.now() : null;
+      notifyListeners();
+      return;
     }
-    notifyListeners();
+
+    if (_webClient != null) {
+      _deviceStates[YoloProps.liveState] = next;
+      _liveStartTime = next == 1 ? DateTime.now() : null;
+      notifyListeners();
+      try {
+        await _webClient!.sendOrder(WebControlOrders.liveStatus, {
+          'status': next == 1 ? 'start' : 'stop',
+        });
+        unawaited(refreshWebControlData());
+      } catch (e) {
+        _appendLog('WEB-8887', 'Go Live error: $e', isError: true);
+      }
+    }
   }
 
   Future<void> toggleRecord() async {
@@ -926,19 +987,29 @@ class YoloBoxController extends ChangeNotifier {
       return;
     }
 
-    await _sendProperty(
-      property: YoloProps.overlay(slotIndex),
-      value: 0,
-      group: YoloGroups.overlay,
-      description: item.name,
-      optimistic: false,
-    );
+    if (_wsClient.isConnected) {
+      await _sendProperty(
+        property: YoloProps.overlay(slotIndex),
+        value: 0,
+        group: YoloGroups.overlay,
+        description: item.name,
+        optimistic: false,
+      );
+      return;
+    }
 
-    if (!_wsClient.isConnected && _webClient != null && item.materialId != null) {
-      await _webClient!.sendOrder(WebControlOrders.materialChange, {
-        'id': item.materialId,
-        'isSelected': nextActive,
-      });
+    if (_webClient != null && item.materialId != null) {
+      try {
+        await _webClient!.sendOrder(WebControlOrders.materialChange, {
+          'id': item.materialId,
+          'isSelected': nextActive,
+        });
+        unawaited(refreshWebControlData());
+      } catch (e) {
+        _appendLog('WEB-8887', 'Overlay error: $e', isError: true);
+      }
+    } else {
+      _appendLog('INFO', 'Overlay ${item.name} belum memiliki ID dari YoloBox');
     }
   }
 
@@ -1273,13 +1344,23 @@ class YoloBoxController extends ChangeNotifier {
   Future<void> switchDeviceTab(int tabId) async {
     _activeDeviceTab = tabId;
     notifyListeners();
-    await _sendProperty(
-      property: YoloProps.menuSwitch,
-      value: tabId,
-      group: YoloGroups.menu,
-      description: 'Switch Device Tab $tabId',
-      optimistic: false,
-    );
+    if (_isDemoMode || _wsClient.isConnected) {
+      await _sendProperty(
+        property: YoloProps.menuSwitch,
+        value: tabId,
+        group: YoloGroups.menu,
+        description: 'Switch Device Tab $tabId',
+        optimistic: false,
+      );
+      return;
+    }
+    if (_webClient != null) {
+      try {
+        await _webClient!.sendOrder(WebControlOrders.tabChange, {'id': tabId});
+      } catch (e) {
+        _appendLog('WEB-8887', 'Tab switch error: $e', isError: true);
+      }
+    }
   }
 
   // --- Logs ---

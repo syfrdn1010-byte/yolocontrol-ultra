@@ -222,7 +222,7 @@ class TopStatusBar extends StatelessWidget {
   String get _statusSubtitle {
     switch (controller.connectionStatus) {
       case ConnectionStatus.connected:
-        return controller.host;
+        return '${controller.host} · ${controller.activeEngineSummary}';
       case ConnectionStatus.demo:
         return 'Simulator Mode';
       case ConnectionStatus.connecting:
